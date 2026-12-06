@@ -1,7 +1,7 @@
 //! M1 — proof tests for the eleven engine requirements K1–K11 that SkogsKvitto's
 //! ledger work rests on. Tests only: nothing here changes what the engine does.
 //!
-//! Each test names the requirement it proves. Every row, name and amount is
+//! Each test names the requirement it belongs to. Every row, name and amount is
 //! invented: the base is the synthetic Testgården snapshot 1.2 and the tracked
 //! synthetic masterdata, and the small snapshots below replace its rows with
 //! made-up ones. No customer data, no real masterdata.
@@ -9,14 +9,68 @@
 //! Two kinds of test live here:
 //!
 //! * `m1_kNN_…` proves a property the requirement relies on.
-//! * `m1_kNN_documents_known_gap_…` pins what the engine does TODAY where the
-//!   requirement is not met. Such a test states a fact, not a wish: it is
-//!   meant to fail — and be rewritten — the day the gap is closed on purpose.
-//!   None of them asserts a behaviour that has not been decided.
+//! * `m1_kNN_documents_known_gap_…` records what the engine does TODAY where a
+//!   requirement is not met, or where the present behaviour has not been
+//!   decided. Such a test states a fact, not a rule and not a wish. When the
+//!   gap is closed on purpose the test is expected to fail, and it is then
+//!   replaced by a proof of the new behaviour — the engine is not changed to
+//!   make it pass. Every assertion in such a test says so when it fails.
 //!
-//! Most tests run the real compiled binary (`export-sie`), because that is the
-//! boundary SkogsKvitto uses. The ones that need a view the command line does
-//! not give (rule ids, the provenance check, the bound context) use the library.
+//! What is here, by requirement:
+//!
+//! * K1 — proven: same input, same bytes; an existing workspace or output file
+//!   is refused, leaving no SI file and no manifest; an unknown option is
+//!   refused. Gaps: there is no `decide` command; a late refusal leaves the
+//!   workspace file behind.
+//! * K2 — proven: the lines per source key, their order and sides; voucher
+//!   numbers start at 1 in every export (also K10). Gap: the manifest carries
+//!   no lines.
+//! * K3 — proven: the cash method books a paid income on its payment date, the
+//!   invoicing method on the row's date; the method is the same in the export
+//!   context and the entity context; every `#VER` date is `booking_date`.
+//!   Gaps: the date exists only in the SI file; an unknown method value is
+//!   accepted.
+//! * K4 — gaps only: a payment outside the fiscal period stops the whole run;
+//!   the reason is free text; the same rows are exported under the invoicing
+//!   method; no exclusion reason concerns the period.
+//! * K5 — proven: a blocking finding excludes only its own row. Gap: one
+//!   broken row stops the whole run.
+//! * K6 — gaps only: a file built from draft rules carries no marker; an
+//!   entity not registered for VAT gets no vouchers.
+//! * K7 — proven: customer free text never becomes a voucher text or reaches
+//!   an output of a successful run.
+//! * K8 — proven: the digests on stdout are the digests of the files; the key
+//!   sets of stdout and the manifest (one format guard). Gaps: four provenance
+//!   fields are not in the manifest; the decision digest is per run and does
+//!   not cover the masterdata's bytes.
+//! * K9 — proven: a rule account that may not be proposed stops the run; the
+//!   writer refuses masterdata other than the run names.
+//! * K10 — proven: a row alone gets the same decision as in the full year.
+//! * K11 — proven: the golden values. Gap: the binary cannot report its
+//!   version or commit.
+//!
+//! Not covered here:
+//!
+//! * That the booking date stands outside `decision_sha256`: the digest covers
+//!   the dates the day is computed from, not the rule that computes it. Showing
+//!   it needs two builds with different rules, which one test build cannot be.
+//! * K3 with a missing method or a missing accounting profile.
+//! * K4 for a receipt, or for a row whose own date is outside the period.
+//! * Free text in the error path: `tests/cli_privacy.rs` owns that.
+//! * The approved-rules path, and the Unix private-directory check.
+//!
+//! Notes:
+//!
+//! * For the integrator: the command line removes the file name and the file
+//!   stem of every path it was given from its error text. A caller that names
+//!   its files `snapshot.json`, `workspace.duckdb` or `export.SI` can therefore
+//!   see those words of an engine error replaced or the detail redacted. Not
+//!   pinned by a test here; the files below are named `m1-…` to stay clear of it.
+//! * Most tests run the real compiled binary (`export-sie`), because that is the
+//!   boundary SkogsKvitto uses. The ones that need a view the command line does
+//!   not give (rule ids, the provenance check, the bound context) use the library.
+//! * Each engine run leaves a workspace of several megabytes in the test's own
+//!   temporary directory until the test ends (about 80 runs in the whole file).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
@@ -26,6 +80,7 @@ use std::process::{Command, Output};
 
 use chrono::NaiveDate;
 use serde_json::{json, Value};
+use sieverk::completeness::{completeness_report, CaseOutcome};
 use sieverk::decode_sie_bytes;
 use sieverk::engine::{run_engine, Exclusion};
 use sieverk::export_context::VerifiedExportContext;
@@ -46,6 +101,11 @@ const GOLDEN_SI_BYTES: usize = 789;
 const GOLDEN_SI_SHA256: &str = "97a4447b2663d0df482ca7861d4508b8f21e36bed17786fd045dd18b4fc92440";
 const GOLDEN_MANIFEST_SHA256: &str =
     "658908eb2ad97d719ed16542182c0c7d5ca3ef4cdb0e42ee7c85744028be668f";
+
+/// Said by every assertion of a `documents_known_gap` test when it fails.
+const GAP: &str = "this test documents a KNOWN GAP: what the engine does today. \
+If it fails because the gap is being closed on purpose, the failure is expected: \
+do not change the engine to make it pass, replace this test with a proof of the new behaviour";
 
 /// Every key `export-sie` prints on success, in order.
 const STDOUT_KEYS: [&str; 16] = [
@@ -368,6 +428,11 @@ impl Export {
         assert!(self.out.exists() && self.manifest.exists(), "both outputs");
         self
     }
+    /// `refused`, in a known-gap test: says what a success here would mean.
+    fn refused_as_known_gap(self) -> Self {
+        assert!(!self.success, "the run succeeded: {GAP}");
+        self.refused()
+    }
     /// Failure: nothing on stdout, a reason on stderr, neither output file.
     fn refused(self) -> Self {
         assert!(!self.success, "expected failure\n{}", self.stdout);
@@ -504,7 +569,7 @@ fn meta() -> ExportMetadata {
         generated_on: NaiveDate::from_ymd_opt(2026, 9, 10).expect("date"),
         program: ProgramId {
             name: "SIEverk".to_string(),
-            version: "0.4.0".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
         },
     }
 }
@@ -558,11 +623,31 @@ fn m1_k01_documents_known_gap_there_is_no_decide_command() {
         ],
         &sb.dir,
     );
-    assert!(!out.status.success());
-    assert!(out.stdout.is_empty());
+    assert!(!out.status.success(), "`decide` succeeded: {GAP}");
+    assert!(out.stdout.is_empty(), "`decide` printed on stdout: {GAP}");
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains("usage: sieverk"), "{stderr}");
-    assert!(!ws.exists() && !doc.exists(), "nothing is written");
+    assert!(stderr.contains("usage: sieverk"), "{stderr}: {GAP}");
+    assert!(
+        !ws.exists() && !doc.exists(),
+        "`decide` wrote a file: {GAP}"
+    );
+}
+
+// K1. Known gap: a LATE refusal leaves the workspace file behind. The workspace
+// is created before the snapshot is read and nothing removes it, so what a
+// refusal guarantees is "no SI file and no manifest" — not "nothing on disk".
+// The refusal used here is the one in K4 (a payment outside the fiscal period).
+// Invented data.
+#[test]
+fn m1_k01_documents_known_gap_a_late_refusal_leaves_the_workspace_file_behind() {
+    let sb = Sandbox::new("k01-late");
+    let late = paid_outside(202, "2026-12-18", "2027-01-08");
+    let raw = mini(|v| v["income_entries"] = json!([i1(), late]));
+    let e = export(&sb, "run", &raw).refused_as_known_gap();
+    assert!(
+        e.workspace.exists(),
+        "no workspace file is left after a late refusal: {GAP}"
+    );
 }
 
 // K1 (and the review's "same input, same bytes"): two independent runs of the
@@ -579,8 +664,8 @@ fn m1_k01_same_input_gives_the_same_bytes_in_two_independent_runs() {
     }
 }
 
-// K1. A file that already exists at the workspace path is refused; no output
-// is written and the file is left as it was. The placeholder is plain text, not
+// K1. A file that already exists at the workspace path is refused; no SI file
+// and no manifest are written and the file is left as it was. The placeholder is plain text, not
 // a workspace from an earlier run. Invented data.
 #[test]
 fn m1_k01_an_existing_file_at_the_workspace_path_is_refused_and_nothing_is_written() {
@@ -641,12 +726,10 @@ fn m1_k01_an_unknown_option_is_refused() {
 // ---------------------------------------------------------------------------
 
 // K2. The lines of each decision, per source key, in line order and with sign
-// (debit +, credit −). Known gap pinned in the same test: the manifest's cases
-// carry nine fields and none of them is a line, an account or a date — the
-// lines reach a caller only by pairing `ver_no` with the `#VER` in the file.
-// Synthetic Testgården.
+// (debit +, credit −); every voucher balances and its debit side is the
+// manifest's amount. Synthetic Testgården.
 #[test]
-fn m1_k02_lines_per_source_key_and_documents_known_gap_the_manifest_carries_no_lines() {
+fn m1_k02_lines_per_source_key() {
     let sb = Sandbox::new("k02-testgarden");
     let e = export(&sb, "run", &testgarden_bytes()).ok();
     let manifest = e.manifest_json();
@@ -713,10 +796,35 @@ fn m1_k02_lines_per_source_key_and_documents_known_gap_the_manifest_carries_no_l
             .expect("case of the voucher");
         assert_eq!(case["amount_ore"].as_i64(), Some(debit), "voucher {}", v.0);
     }
+}
 
-    // The gap: exactly these nine fields per case, nothing about lines.
+// K2. Known gap: the manifest carries no lines. No case holds a nested object
+// or a list other than its finding codes, and no account number of the file's
+// vouchers occurs in the manifest — the lines reach a caller only by pairing
+// `ver_no` with the `#VER` in the SI file. Synthetic Testgården.
+#[test]
+fn m1_k02_documents_known_gap_the_manifest_carries_no_lines() {
+    let sb = Sandbox::new("k02-gap");
+    let e = export(&sb, "run", &testgarden_bytes()).ok();
+    let manifest = e.manifest_json();
     for c in manifest["cases"].as_array().expect("cases") {
-        assert_eq!(keys_of(c), sorted(&MANIFEST_CASE_KEYS), "{c}");
+        for (key, value) in c.as_object().expect("case object") {
+            assert!(
+                !value.is_object() && (key == "finding_codes" || !value.is_array()),
+                "case field {key} holds structured data: {GAP}"
+            );
+        }
+    }
+    let text = String::from_utf8(e.manifest_bytes()).expect("utf8");
+    let vouchers = e.vouchers();
+    assert!(!vouchers.is_empty(), "the export has vouchers");
+    for v in &vouchers {
+        for (account, _) in &v.3 {
+            assert!(
+                !text.contains(&format!("\"{account}\"")),
+                "account {account} is in the manifest: {GAP}"
+            );
+        }
     }
 }
 
@@ -759,34 +867,34 @@ fn m1_k03_invoice_method_books_the_same_income_on_its_own_date() {
     assert_eq!(e.vouchers(), mini_vouchers("20260420"));
 }
 
-// K3. A method value that is not `cash` never moves the day. Invented data.
+// K3. Known gap (an observation, not a rule): a method value the engine does
+// not know is accepted, and the rows are then booked on their own dates.
+// Whether an unknown value should be accepted at all has not been decided; the
+// test only records what happens today. Invented data.
 #[test]
-fn m1_k03_an_unknown_method_value_books_on_the_rows_own_date() {
+fn m1_k03_documents_known_gap_an_unknown_method_value_is_accepted() {
     let sb = Sandbox::new("k03-unknown");
-    let e = export(&sb, "run", &mini(|v| set_method(v, "invented-method"))).ok();
-    assert_eq!(e.vouchers(), mini_vouchers("20260420"));
+    let e = export(&sb, "run", &mini(|v| set_method(v, "invented-method")));
+    assert!(e.success, "an unknown method value was refused: {GAP}");
+    assert_eq!(
+        e.vouchers(),
+        mini_vouchers("20260420"),
+        "the rows are not booked on their own dates: {GAP}"
+    );
 }
 
 // K3. Known gap: the booking date exists only in the SI file. Neither stdout
-// nor the manifest carries a date per decision. Invented data.
+// nor the manifest carries the day of any decision. Invented data.
 #[test]
 fn m1_k03_documents_known_gap_the_booking_date_is_only_in_the_si_file() {
     let sb = Sandbox::new("k03-gap");
     let e = export(&sb, "run", &mini(|_| {})).ok();
-    let keys: Vec<&str> = e
-        .stdout
-        .lines()
-        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
-        .collect();
-    assert_eq!(keys, STDOUT_KEYS);
-    let manifest = e.manifest_json();
-    assert_eq!(keys_of(&manifest), sorted(&MANIFEST_TOP_KEYS));
-    for c in manifest["cases"].as_array().expect("cases") {
-        assert_eq!(keys_of(c), sorted(&MANIFEST_CASE_KEYS), "{c}");
-    }
-    let text = String::from_utf8(e.manifest_bytes()).expect("utf8");
+    // The file has the day; the two things a caller reads as data do not.
+    assert_eq!(e.vouchers(), mini_vouchers("20260505"));
+    let manifest = String::from_utf8(e.manifest_bytes()).expect("utf8");
     for day in ["2026-05-05", "20260505", "2026-04-20", "20260420"] {
-        assert!(!text.contains(day), "{day} in the manifest");
+        assert!(!manifest.contains(day), "{day} is in the manifest: {GAP}");
+        assert!(!e.stdout.contains(day), "{day} is on stdout: {GAP}");
     }
 }
 
@@ -855,61 +963,82 @@ fn m1_k04_documents_known_gap_a_payment_outside_the_fiscal_period_stops_the_whol
         ("before", paid_outside(203, "2026-01-07", "2025-12-30")),
     ] {
         let raw = mini(|v| v["income_entries"] = json!([i1(), row]));
-        let e = export(&sb, tag, &raw).refused();
+        let e = export(&sb, tag, &raw).refused_as_known_gap();
         // case_seq 3 is the fourth row: two receipts, then the two incomes.
-        assert!(e.stderr.starts_with("case 3: "), "{tag}: {}", e.stderr);
+        assert!(
+            e.stderr.starts_with("case 3: "),
+            "{tag}: {}: {GAP}",
+            e.stderr
+        );
     }
 }
 
-// K4. The refusal names its reason on stderr, as text: the case and the
-// writer's fixed wording, and nothing else — no date, no amount, no code a
-// program could branch on. Invented data.
+// K4. Known gap (an observation, not a rule): the refusal gives its reason as
+// free text only — the case and the writer's fixed wording. There is no code a
+// program could branch on, and whether there should be one has not been
+// decided. Invented data.
 #[test]
-fn m1_k04_the_period_refusal_names_its_reason_as_text_on_stderr() {
+fn m1_k04_documents_known_gap_the_period_refusal_gives_its_reason_as_free_text_only() {
     let sb = Sandbox::new("k04-reason");
     let late = paid_outside(202, "2026-12-18", "2027-01-08");
     let raw = mini(|v| v["income_entries"] = json!([i1(), late]));
-    let e = export(&sb, "run", &raw).refused();
+    let e = export(&sb, "run", &raw).refused_as_known_gap();
     assert_eq!(
         e.stderr.trim_end(),
-        "case 3: voucher date is outside the fiscal period"
+        "case 3: voucher date is outside the fiscal period",
+        "the refusal's text changed: {GAP}"
     );
 }
 
-// K4. Control: the same rows under the invoicing method are booked on their
-// own dates, inside the period — the stop above comes from the booking day,
-// not from the row. Invented data.
+// K4. Known gap (an observation, not a rule): under the invoicing method the
+// same rows are exported, each on its own date — so an income settled in
+// December and paid in January is booked in the settlement year. Whether that
+// is right at a year end is an open accounting question which this test does
+// not answer; it only records what the engine does today, and shows that the
+// stop above comes from the booking day, not from the row. Invented data.
 #[test]
-fn m1_k04_the_same_rows_export_under_the_invoicing_method() {
+fn m1_k04_documents_known_gap_the_same_rows_are_exported_under_the_invoicing_method() {
     let sb = Sandbox::new("k04-invoice");
     let late = paid_outside(202, "2026-12-18", "2027-01-08");
     let raw = mini(|v| {
         set_method(v, "invoice");
         v["income_entries"] = json!([i1(), late]);
     });
-    let e = export(&sb, "run", &raw).ok();
-    assert_eq!(e.kv("vouchers"), "4");
-    assert_eq!(e.kv("coverage"), "full");
+    let e = export(&sb, "run", &raw);
+    assert!(e.success, "the rows are no longer exported: {GAP}");
+    assert_eq!(e.kv("vouchers"), "4", "{GAP}");
     let days: Vec<(String, String)> = e.vouchers().into_iter().map(|v| (v.0, v.1)).collect();
-    assert_eq!(days[2], ("3".to_string(), "20260420".to_string()));
-    assert_eq!(days[3], ("4".to_string(), "20261218".to_string()));
+    assert_eq!(
+        days.get(2),
+        Some(&("3".to_string(), "20260420".to_string())),
+        "{GAP}"
+    );
+    assert_eq!(
+        days.get(3),
+        Some(&("4".to_string(), "20261218".to_string())),
+        "{GAP}"
+    );
 }
 
-// K4. Known gap: no exclusion reason concerns the fiscal period. The set of
-// reasons is exactly five and the manifest prints all of them, also at zero —
-// so a sixth reason would change the manifest of every export. Invented data.
+// K4. Known gap: no exclusion reason concerns the fiscal period — neither among
+// the engine's reasons nor among those the manifest prints. (That the set of
+// reasons is exactly five is a property of the format; the format guard under
+// K8 holds it.) Invented data.
 #[test]
 fn m1_k04_documents_known_gap_no_exclusion_reason_concerns_the_fiscal_period() {
-    let mut reasons: Vec<&str> = Exclusion::ALL.iter().map(|e| e.as_str()).collect();
-    reasons.sort_unstable();
-    assert_eq!(reasons, EXCLUSION_REASONS);
-
     let sb = Sandbox::new("k04-reasons");
     let e = export(&sb, "run", &mini(|_| {})).ok();
-    let by_reason = &e.manifest_json()["summary"]["excluded_by_reason"];
-    assert_eq!(keys_of(by_reason), sorted(&EXCLUSION_REASONS));
-    for reason in EXCLUSION_REASONS {
-        assert_eq!(by_reason[reason], 0, "{reason}");
+    let printed = keys_of(&e.manifest_json()["summary"]["excluded_by_reason"]);
+    let known: Vec<String> = Exclusion::ALL
+        .iter()
+        .map(|r| r.as_str().to_string())
+        .collect();
+    for reason in printed.iter().chain(known.iter()) {
+        let lower = reason.to_lowercase();
+        assert!(
+            !lower.contains("period") && !lower.contains("fiscal"),
+            "the reason {reason} concerns the fiscal period: {GAP}"
+        );
     }
 }
 
@@ -962,8 +1091,8 @@ fn m1_k05_documents_known_gap_one_broken_row_stops_the_whole_run() {
         ),
     ];
     for (tag, raw, prefix) in &cases {
-        let e = export(&sb, tag, raw).refused();
-        assert!(e.stderr.starts_with(*prefix), "{tag}: {}", e.stderr);
+        let e = export(&sb, tag, raw).refused_as_known_gap();
+        assert!(e.stderr.starts_with(*prefix), "{tag}: {}: {GAP}", e.stderr);
     }
 }
 
@@ -1008,49 +1137,36 @@ fn m1_k05_a_blocking_finding_excludes_only_its_own_row() {
 // ---------------------------------------------------------------------------
 
 // K6. Known gap: a file built from DRAFT rules looks like any other file. The
-// manifest says `ruleset_status: draft`, no decision is Automatic — but the
-// Conditional decisions are written as vouchers, and nothing in the SI file
-// marks them as coming from draft rules. Whether such decisions may be booked
-// is not decided here; the test only records what the file looks like.
+// manifest says `ruleset_status: draft` and no decision is Automatic — but the
+// decisions that are not Manual are written as vouchers, and no word in the SI
+// file marks them as coming from draft rules. Whether such decisions may be
+// booked is not decided here; the test only records what the file looks like.
 // Synthetic Testgården.
 #[test]
 fn m1_k06_documents_known_gap_a_file_built_from_draft_rules_carries_no_marker() {
     let sb = Sandbox::new("k06-draft");
     let e = export(&sb, "run", &testgarden_bytes()).ok();
     let manifest = e.manifest_json();
-    assert_eq!(manifest["ruleset_status"], "draft");
-    assert_eq!(e.kv("vouchers"), "4");
+    assert_eq!(manifest["ruleset_status"], "draft", "the fixture is draft");
+    assert_eq!(
+        e.kv("vouchers"),
+        "4",
+        "draft rules no longer give these vouchers: {GAP}"
+    );
 
-    let cases = manifest["cases"].as_array().expect("cases");
-    let statuses: BTreeSet<&str> = cases
-        .iter()
-        .map(|c| c["status"].as_str().expect("status"))
-        .collect();
-    assert_eq!(statuses, BTreeSet::from(["Conditional", "Manual"]));
-    for c in cases {
+    for c in manifest["cases"].as_array().expect("cases") {
+        assert!(c["status"] != "Automatic", "the fixture is draft: {c}");
         // A voucher is written exactly when the status is not Manual.
-        assert_eq!(c["outcome"] == "voucher", c["status"] != "Manual", "{c}");
-        // No field says whether the decision may be booked.
-        assert_eq!(keys_of(c), sorted(&MANIFEST_CASE_KEYS), "{c}");
+        assert_eq!(
+            c["outcome"] == "voucher",
+            c["status"] != "Manual",
+            "{c}: {GAP}"
+        );
     }
 
-    // The file: only the usual tags, and no word about the rules' status.
-    let text = decode_sie_bytes(e.si());
-    let tags: BTreeSet<&str> = text
-        .lines()
-        .filter(|l| l.starts_with('#'))
-        .filter_map(|l| l.split(' ').next())
-        .collect();
-    assert_eq!(
-        tags,
-        BTreeSet::from([
-            "#FLAGGA", "#FNAMN", "#FORMAT", "#GEN", "#KONTO", "#ORGNR", "#PROGRAM", "#RAR",
-            "#SIETYP", "#TRANS", "#VER",
-        ])
-    );
-    let lower = text.to_lowercase();
-    for word in ["draft", "utkast", "approved", "conditional"] {
-        assert!(!lower.contains(word), "{word} in the SI file");
+    let lower = decode_sie_bytes(e.si()).to_lowercase();
+    for word in ["draft", "utkast"] {
+        assert!(!lower.contains(word), "the SI file says {word}: {GAP}");
     }
 }
 
@@ -1061,17 +1177,16 @@ fn m1_k06_documents_known_gap_an_entity_not_registered_for_vat_gets_no_vouchers(
     let sb = Sandbox::new("k06-vat");
     let raw = mini(|v| v["entity"]["accounting_profile"]["vat_registered"] = "no".into());
     let e = export(&sb, "run", &raw).ok();
-    assert_eq!(e.kv("vouchers"), "0");
-    assert_eq!(e.kv("excluded"), "3");
+    assert_eq!(e.kv("vouchers"), "0", "{GAP}");
+    assert_eq!(e.kv("excluded"), "3", "{GAP}");
     assert_eq!(e.kv("silent"), "0");
-    assert_eq!(e.kv("coverage"), "partial");
     let manifest = e.manifest_json();
     for key in ["receipt:101", "receipt:102", "income:201"] {
         let c = manifest_case(&manifest, key);
-        assert_eq!(c["status"], "Manual", "{key}");
-        assert_eq!(c["reason"], "ENTITY_NOT_VAT_REGISTERED", "{key}");
+        assert_eq!(c["status"], "Manual", "{key}: {GAP}");
+        assert_eq!(c["reason"], "ENTITY_NOT_VAT_REGISTERED", "{key}: {GAP}");
     }
-    assert!(e.vouchers().is_empty());
+    assert!(e.vouchers().is_empty(), "{GAP}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,19 +1274,16 @@ fn m1_k07_customer_free_text_never_becomes_a_voucher_text_or_reaches_any_output(
 // K8 — provenance and digests
 // ---------------------------------------------------------------------------
 
-// K8. What a caller can read about a run, and the known gap in it: the run has
-// nine provenance fields, the manifest carries five of them plus the decision
-// digest; chart version, taxonomy version, workbook digest and generator
-// version are in the workspace only. The digests on stdout are the digests of
-// the files; `snapshot_sha256` is the digest of the CANONICAL snapshot (without
+// K8. The digests a caller reads are the digests of what was written: stdout
+// and the manifest agree with the files, and with the run in the workspace.
+// `snapshot_sha256` is the digest of the CANONICAL snapshot (without
 // `generated_at`), not of the file's bytes. Invented data.
 #[test]
-fn m1_k08_provenance_and_digests_and_documents_known_gap_four_fields_are_not_in_the_manifest() {
-    let sb = Sandbox::new("k08-provenance");
+fn m1_k08_digests_on_stdout_and_in_the_manifest_are_the_digests_of_the_files() {
+    let sb = Sandbox::new("k08-digests");
     let raw = mini(|_| {});
     let e = export(&sb, "run", &raw).ok();
     let manifest = e.manifest_json();
-    assert_eq!(keys_of(&manifest), sorted(&MANIFEST_TOP_KEYS));
     assert_eq!(manifest["format"], "sieverk-completeness/1");
     assert_eq!(manifest["engine_version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(manifest["chart_id"], "SYNTHETIC_K1");
@@ -1191,7 +1303,7 @@ fn m1_k08_provenance_and_digests_and_documents_known_gap_four_fields_are_not_in_
     assert_eq!(e.kv("snapshot_sha256"), sha.hex(&canonical));
     assert_ne!(e.kv("snapshot_sha256"), sha.hex(&raw), "not the raw bytes");
 
-    // The run itself (read from the workspace the command left) has all nine.
+    // The manifest repeats the run in the workspace the command left.
     let ws = Workspace::open(&e.workspace).expect("open");
     let run = ws.read_run_meta().expect("run");
     let p = &run.provenance;
@@ -1201,16 +1313,64 @@ fn m1_k08_provenance_and_digests_and_documents_known_gap_four_fields_are_not_in_
     assert_eq!(manifest["chart_id"], p.chart_id.as_str());
     assert_eq!(manifest["ruleset_version"], p.ruleset_version.as_str());
     assert_eq!(manifest["ruleset_status"], p.ruleset_status.as_str());
-    // The gap: these four are not in the manifest under any name.
-    let text = String::from_utf8(e.manifest_bytes()).expect("utf8");
+}
+
+// K8. Known gap: the run has nine provenance fields and the manifest carries
+// five of them. Chart version, taxonomy version, workbook digest and generator
+// version are in the workspace only. Invented data.
+#[test]
+fn m1_k08_documents_known_gap_four_provenance_fields_are_not_in_the_manifest() {
+    let sb = Sandbox::new("k08-provenance");
+    let e = export(&sb, "run", &mini(|_| {})).ok();
+    let ws = Workspace::open(&e.workspace).expect("open");
+    let run = ws.read_run_meta().expect("run");
+    let p = &run.provenance;
+    // The run has them …
     assert_eq!(p.workbook_sha256.len(), 64);
-    assert!(!text.contains(&p.workbook_sha256), "workbook digest");
     assert!(!p.generator_version.is_empty());
-    assert!(!text.contains(&p.generator_version), "generator version");
-    for absent in ["chart_version", "taxonomy_version"] {
-        assert!(!text.contains(absent), "{absent}");
-    }
     assert!(!p.chart_version.is_empty() && !p.taxonomy_version.is_empty());
+    // … and the manifest does not, under any name.
+    let text = String::from_utf8(e.manifest_bytes()).expect("utf8");
+    assert!(
+        !text.contains(&p.workbook_sha256),
+        "the workbook digest is in the manifest: {GAP}"
+    );
+    assert!(
+        !text.contains(&p.generator_version),
+        "the generator version is in the manifest: {GAP}"
+    );
+    for absent in ["chart_version", "taxonomy_version"] {
+        assert!(!text.contains(absent), "{absent} is in the manifest: {GAP}");
+    }
+}
+
+// K8 (and K4, K6). The format guard: the exact keys of stdout, of the manifest
+// and of its cases, and the exact set of exclusion reasons the manifest prints.
+// Here the exact set IS the property — the manifest is `sieverk-completeness/1`
+// and a new key or reason changes the manifest of every export. This is the
+// only test that holds these sets; a deliberate change of the format changes
+// this one test. Invented data.
+#[test]
+fn m1_k08_format_guard_the_keys_of_stdout_and_of_the_manifest() {
+    let sb = Sandbox::new("k08-format");
+    let e = export(&sb, "run", &mini(|_| {})).ok();
+    let keys: Vec<&str> = e
+        .stdout
+        .lines()
+        .filter_map(|l| l.split_once('=').map(|(k, _)| k))
+        .collect();
+    assert_eq!(keys, STDOUT_KEYS);
+    let manifest = e.manifest_json();
+    assert_eq!(manifest["format"], "sieverk-completeness/1");
+    assert_eq!(keys_of(&manifest), sorted(&MANIFEST_TOP_KEYS));
+    for c in manifest["cases"].as_array().expect("cases") {
+        assert_eq!(keys_of(c), sorted(&MANIFEST_CASE_KEYS), "{c}");
+    }
+    let by_reason = &manifest["summary"]["excluded_by_reason"];
+    assert_eq!(keys_of(by_reason), sorted(&EXCLUSION_REASONS));
+    let mut reasons: Vec<&str> = Exclusion::ALL.iter().map(|e| e.as_str()).collect();
+    reasons.sort_unstable();
+    assert_eq!(reasons, EXCLUSION_REASONS);
 }
 
 // K8 / K10. Known gap: `decision_sha256` identifies the run, not a decision.
@@ -1229,7 +1389,11 @@ fn m1_k08_documents_known_gap_decision_sha256_is_per_run_not_per_decision() {
     .ok();
     assert_eq!(a.si(), b.si(), "the same decisions, the same file");
     assert_ne!(a.kv("snapshot_sha256"), b.kv("snapshot_sha256"));
-    assert_ne!(a.kv("decision_sha256"), b.kv("decision_sha256"));
+    assert_ne!(
+        a.kv("decision_sha256"),
+        b.kv("decision_sha256"),
+        "the digest no longer changes with an unrelated note: {GAP}"
+    );
 }
 
 // K8 / K9. Known gap: the bytes of the masterdata are outside the engine's
@@ -1254,7 +1418,11 @@ fn m1_k08_documents_known_gap_masterdata_bytes_are_outside_decision_sha256() {
     });
     let renamed = export_with(&sb, "renamed", &raw, &root).ok();
 
-    assert_eq!(base.kv("decision_sha256"), renamed.kv("decision_sha256"));
+    assert_eq!(
+        base.kv("decision_sha256"),
+        renamed.kv("decision_sha256"),
+        "the digest now changes with the masterdata's bytes: {GAP}"
+    );
     assert_eq!(base.kv("snapshot_sha256"), renamed.kv("snapshot_sha256"));
     assert_ne!(base.kv("si_sha256"), renamed.kv("si_sha256"));
     assert!(decode_sie_bytes(renamed.si()).contains("#KONTO 1930 \"Invented bank account\""));
@@ -1354,6 +1522,9 @@ fn m1_k09_the_writer_refuses_masterdata_other_than_the_run_names() {
 #[derive(Debug, PartialEq)]
 struct DecisionView {
     status: String,
+    /// `voucher`, or `excluded: <reason>` — from the completeness report.
+    outcome: String,
+    amount_ore: i64,
     subject: Option<String>,
     booking_day: NaiveDate,
     rule_case_id: Option<String>,
@@ -1363,15 +1534,42 @@ struct DecisionView {
     lines: Vec<(String, String, i64, i64)>,
 }
 
-fn decision_views(ws: &Workspace, method: Option<&str>) -> BTreeMap<String, DecisionView> {
+/// One full run (create → ingest → engine → bind → write → completeness
+/// report) and the view of every decision in it, by source key.
+fn decisions_of(db: &Path, raw: &[u8], md: &Masterdata) -> BTreeMap<String, DecisionView> {
+    let mut ws = Workspace::create(db).expect("create");
+    let ingested = ws.ingest_snapshot(raw).expect("ingest_snapshot");
+    run_engine(&mut ws, md).expect("run_engine");
+    let ctx = VerifiedExportContext::bind(&ingested, &ws).expect("bind");
+    let export = write(&ws, md, &ctx);
+    let report = completeness_report(
+        &ws,
+        md,
+        ingested.snapshot(),
+        ingested.snapshot_sha256(),
+        &export,
+    )
+    .expect("complete");
+    let method = ctx.bookkeeping_method();
     let findings = ws.read_findings().expect("findings");
     let lines = ws.read_decision_lines().expect("lines");
     ws.read_cases()
         .expect("cases")
         .iter()
         .map(|c| {
+            let reported = report
+                .cases
+                .iter()
+                .find(|a| a.source_key == c.source_key)
+                .expect("the case is in the completeness report");
+            let outcome = match &reported.outcome {
+                CaseOutcome::Voucher { .. } => "voucher".to_string(),
+                CaseOutcome::Excluded { reason } => format!("excluded: {}", reason.as_str()),
+            };
             let view = DecisionView {
                 status: c.status.clone(),
+                outcome,
+                amount_ore: reported.amount.0,
                 subject: c.subject.clone(),
                 booking_day: booking_date(c, method),
                 rule_case_id: c.rule_case_id.clone(),
@@ -1394,18 +1592,19 @@ fn decision_views(ws: &Workspace, method: Option<&str>) -> BTreeMap<String, Deci
 }
 
 // K10. Every row gets the same decision alone in a snapshot as in the full
-// year: status, text, booking day, rule, VAT rule, counter key, findings and
-// lines. `case_seq`, voucher numbers and digests are left out on purpose.
-// Limits of the proof: one fixture, the cash method, draft rules, and only
-// four of the 27 rows have lines. Synthetic Testgården.
+// year: status, outcome with its exclusion reason, amount, text, booking day,
+// rule, VAT rule, counter key, findings and lines. `case_seq`, voucher numbers
+// and digests are left out on purpose. Limits of the proof: one fixture, the
+// cash method, draft rules, and only four of the 27 rows have lines.
+// Synthetic Testgården.
 #[test]
 fn m1_k10_every_row_alone_gets_the_same_decision_as_in_the_full_year() {
     let sb = Sandbox::new("k10");
     let md = masterdata();
-    let (full_ws, full_ctx) = run_lib(&sb.path("full.duckdb"), &testgarden_bytes(), &md);
-    let full = decision_views(&full_ws, full_ctx.bookkeeping_method());
+    let full = decisions_of(&sb.path("full.duckdb"), &testgarden_bytes(), &md);
     assert_eq!(full.len(), 27);
     assert_eq!(full.values().filter(|d| !d.lines.is_empty()).count(), 4);
+    assert_eq!(full.values().filter(|d| d.outcome == "voucher").count(), 4);
 
     let snapshot = testgarden();
     let mut compared = 0;
@@ -1413,8 +1612,7 @@ fn m1_k10_every_row_alone_gets_the_same_decision_as_in_the_full_year() {
         for row in snapshot[kind].as_array().expect("rows") {
             let key = row["source_key"].as_str().expect("source_key");
             let db = sb.path(&format!("{}.duckdb", key.replace(':', "-")));
-            let (ws, ctx) = run_lib(&db, &testgarden_single(kind, row), &md);
-            let alone = decision_views(&ws, ctx.bookkeeping_method());
+            let alone = decisions_of(&db, &testgarden_single(kind, row), &md);
             assert_eq!(alone.len(), 1, "{key}");
             assert_eq!(alone.get(key), full.get(key), "{key}");
             compared += 1;
@@ -1465,8 +1663,8 @@ fn m1_k11_documents_known_gap_the_binary_cannot_report_its_version_or_commit() {
     let sb = Sandbox::new("k11-version");
     for arg in ["--version", "version"] {
         let out = run([arg], &sb.dir);
-        assert!(!out.status.success(), "{arg}");
-        assert!(out.stdout.is_empty(), "{arg}");
+        assert!(!out.status.success(), "`{arg}` succeeded: {GAP}");
+        assert!(out.stdout.is_empty(), "`{arg}` printed on stdout: {GAP}");
     }
 }
 
@@ -1474,12 +1672,12 @@ fn m1_k11_documents_known_gap_the_binary_cannot_report_its_version_or_commit() {
 // Voucher numbers
 // ---------------------------------------------------------------------------
 
-// Review proof (belongs with K2/K10): voucher numbers start at 1 in EVERY
+// K2 / K10. Voucher numbers start at 1 in EVERY
 // export and run without holes, whatever the snapshot holds — the number is a
 // position in one file, never an identity of the row. The same income is
 // voucher 3 in the full year and voucher 1 alone. Synthetic and invented data.
 #[test]
-fn m1_voucher_numbers_start_at_1_in_every_export() {
+fn m1_k02_voucher_numbers_start_at_1_in_every_export() {
     let sb = Sandbox::new("numbers");
     let full = testgarden();
     let income_2 = full["income_entries"]

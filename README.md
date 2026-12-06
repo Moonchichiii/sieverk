@@ -46,25 +46,13 @@ the next gated drops (SV-03, SV-04) in SkogsKvitto's `docs/SIE-plan-2026-09.md`.
 
 ## Requirement proofs (M1)
 
-`tests/m1_requirement_proofs.rs` proves, on synthetic data only, the engine
-properties that SkogsKvitto's ledger requirements K1–K11 rest on. Its header
-and test names are the authority; this is only the map.
-
-Proven as properties: same input gives the same bytes, and refusals write
-nothing (K1); the lines per source key (K2); the booking-date rule, cash and
-invoicing method (K3); customer free text never reaches an output (K7); the
-account and provenance checks (K9); a row alone gets the same decision as in
-the full year (K10); the golden values and voucher numbers from 1 in every
-export (K11).
-
-Pinned as known gaps (`…documents_known_gap…` — present behaviour, not a
-decision): there is no `decide` command (K1); lines and booking date exist
-only in the SI file (K2, K3); one row outside the fiscal period, or one broken
-row, stops the whole run (K4, K5); a file built from draft rules carries no
-marker, and an entity not registered for VAT gets no vouchers (K6); four of
-the nine provenance fields are not in the manifest, the decision digest is per
-run and does not cover the masterdata's bytes (K8); the binary cannot report
-its version or commit (K11).
+`tests/m1_requirement_proofs.rs` holds the proof tests, on synthetic data
+only, for the engine properties that SkogsKvitto's ledger requirements K1–K11
+rest on. The file's own header is the authority: it lists what is proven and
+what is pinned per requirement, and what is not covered. Tests named
+`…documents_known_gap…` record what the engine does today where a requirement
+is not met or not decided — a fact, not a rule; when such a gap is closed on
+purpose the test is replaced by a proof of the new behaviour.
 
 ## Next
 
