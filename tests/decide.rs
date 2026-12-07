@@ -1,0 +1,1293 @@
+//! M2-DECIDE-01 — the `decide` command and its decision document
+//! (`sieverk-decisions/1`, `docs/decisions-contract.md`).
+//!
+//! Everything here runs the real compiled binary, because the command line is
+//! the boundary a caller uses. Every row, name and amount is invented: the base
+//! is the synthetic Testgården snapshot 1.2 and the tracked synthetic
+//! masterdata, which is DRAFT — so every decision below is a draft decision and
+//! the tests say so. No customer data, no real masterdata.
+//!
+//! What is proven, by the requirement it belongs to (K1–K11 as in
+//! `tests/m1_requirement_proofs.rs`, which holds the proofs that replaced a
+//! known gap):
+//!
+//! * K1 — same input, same bytes; an existing workspace or decision document
+//!   is refused and left as it was; an unknown option is refused; a whole-run
+//!   refusal carries a stable code and writes no document.
+//! * K2 — every decision balances, in exact decimal strings and no JSON float;
+//!   every line's amount is the source row's own amount; every line names the
+//!   rule that gave it; decisions and the vouchers of `export-sie` agree line
+//!   for line, date for date and text for text on every snapshot that exports.
+//! * K5/K6 — a row without a decision is a stop with a code, never an omission.
+//! * K6 — a decision from draft rules says `draft` on every line.
+//! * K7 — customer free text never reaches the decision document.
+//! * K8 — `body_sha256` is the digest of the canonical body, and stdout's
+//!   digests are the digests of the file.
+//! * K10 — a row alone gets the same row in the document as in the full year.
+//! * E3 — a rounding line, with a TEST-ONLY rounding account.
+
+use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use serde_json::{json, Value};
+use sieverk::decode_sie_bytes;
+use sieverk::money::Ore;
+use sieverk::vouchers::parse_vouchers;
+use sieverk::workspace::Workspace;
+
+const BIN: &str = env!("CARGO_BIN_EXE_sieverk");
+const CRATE: &str = env!("CARGO_MANIFEST_DIR");
+const SYNTHETIC_ROOT: &str = "fixtures/masterdata/synthetic/generated";
+const TESTGARDEN: &str = "fixtures/snapshots/testgarden-2026-1.2.json";
+
+const STOP_CODES: [&str; 6] = [
+    "BLOCKING_FINDINGS",
+    "BOOKING_DATE_OUTSIDE_FISCAL_PERIOD",
+    "ENTITY_NOT_VAT_REGISTERED",
+    "MANUAL_AUTOMATION",
+    "ROUNDING_NOT_IMPLEMENTED",
+    "VAT_BRANCH_NOT_IMPLEMENTED",
+];
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// A fresh directory per test; removed on drop.
+struct Sandbox {
+    dir: PathBuf,
+}
+
+impl Sandbox {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("sieverk-decide-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("sandbox");
+        // SIE-OUT-01: the commands write only into private directories.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod 0700");
+        }
+        Self { dir }
+    }
+    fn path(&self, name: &str) -> PathBuf {
+        self.dir.join(name)
+    }
+    /// A copy of the tracked synthetic masterdata root, for tests that edit it.
+    fn masterdata_copy(&self, name: &str) -> PathBuf {
+        let to = self.path(name);
+        fs::create_dir_all(&to).expect("md dir");
+        for entry in fs::read_dir(repo(SYNTHETIC_ROOT)).expect("synthetic root") {
+            let entry = entry.expect("entry");
+            fs::copy(entry.path(), to.join(entry.file_name())).expect("copy md");
+        }
+        to
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn repo(rel: &str) -> PathBuf {
+    Path::new(CRATE).join(rel)
+}
+
+fn testgarden_bytes() -> Vec<u8> {
+    fs::read(repo(TESTGARDEN)).expect("fixture")
+}
+
+fn testgarden() -> Value {
+    serde_json::from_slice(&testgarden_bytes()).expect("json")
+}
+
+fn to_bytes(v: &Value) -> Vec<u8> {
+    serde_json::to_vec(v).expect("serialise")
+}
+
+/// An invented receipt in the shape of the Testgården rows.
+fn receipt(id: i64, category: &str, date: &str, net: &str, vat: &str, total: &str) -> Value {
+    json!({
+        "area": "ovrigt",
+        "category": category,
+        "category_context": {
+            "investment_risk": false,
+            "requires_business_share": true,
+            "sensitive": false,
+            "vat_check": false
+        },
+        "confirmed_at": "2026-09-30T12:00:00+02:00",
+        "date": date,
+        "entry_type": "expense",
+        "has_image": false,
+        "id": id,
+        "net_amount": net,
+        "note": "Invented receipt",
+        "ordinal_number": id - 100,
+        "payment_method": "company_account",
+        "property_id": 1,
+        "rounding_amount": "0.00",
+        "source_key": format!("receipt:{id}"),
+        "total_amount": total,
+        "vat_amount": vat,
+        "vendor": "Invented Supplier AB"
+    })
+}
+
+/// An invented income entry in the shape of the Testgården rows.
+fn income(id: i64, date: &str, paid: Option<&str>, ex: &str, vat: &str, inc: &str) -> Value {
+    json!({
+        "amount_ex_vat": ex,
+        "amount_inc_vat": inc,
+        "buyer_name": "Invented Buyer AB",
+        "date": date,
+        "description": "Invented delivery",
+        "document_count": 0,
+        "id": id,
+        "income_type": "leveransvirke",
+        "invoice_number": format!("INV-{id}"),
+        "payment_date": paid,
+        "property_id": 1,
+        "source_key": format!("income:{id}"),
+        "vat_amount": vat
+    })
+}
+
+fn r1() -> Value {
+    receipt(101, "Bränsle", "2026-03-14", "800.00", "200.00", "1000.00")
+}
+fn r2() -> Value {
+    receipt(
+        102,
+        "Skogsvård",
+        "2026-06-09",
+        "12000.00",
+        "3000.00",
+        "15000.00",
+    )
+}
+fn i1() -> Value {
+    income(
+        201,
+        "2026-04-20",
+        Some("2026-05-05"),
+        "40000.00",
+        "10000.00",
+        "50000.00",
+    )
+}
+
+/// The small invented snapshot: Testgården's entity and properties with two
+/// receipts (101 Bränsle, 102 Skogsvård) and one paid income (201), then `edit`.
+fn mini(edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    let mut v = testgarden();
+    v["receipts"] = json!([r1(), r2()]);
+    v["income_entries"] = json!([i1()]);
+    edit(&mut v);
+    to_bytes(&v)
+}
+
+fn set_method(v: &mut Value, method: &str) {
+    v["entity"]["accounting_profile"]["bookkeeping_method"] = method.into();
+}
+
+fn run<I, S>(args: I, cwd: &Path) -> Output
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    Command::new(BIN)
+        .args(args)
+        .current_dir(cwd)
+        .output()
+        .expect("spawn sieverk")
+}
+
+/// One `decide` process and everything it left behind.
+struct Decide {
+    success: bool,
+    stdout: String,
+    stderr: String,
+    workspace: PathBuf,
+    decisions: PathBuf,
+}
+
+impl Decide {
+    fn ok(self) -> Self {
+        assert!(
+            self.success,
+            "expected success\n{}\n{}",
+            self.stdout, self.stderr
+        );
+        assert!(self.stderr.is_empty(), "stderr on success: {}", self.stderr);
+        assert!(self.decisions.exists(), "the decision document");
+        self
+    }
+    /// Failure with `code`: nothing on stdout, no decision document.
+    fn refused(self, code: &str) -> Self {
+        assert!(!self.success, "expected failure\n{}", self.stdout);
+        assert!(self.stdout.is_empty(), "stdout on failure: {}", self.stdout);
+        let prefix = format!("decide refused [{code}]: ");
+        assert!(self.stderr.starts_with(&prefix), "{}", self.stderr);
+        assert!(!self.decisions.exists(), "no decision document on failure");
+        self
+    }
+    fn bytes(&self) -> Vec<u8> {
+        fs::read(&self.decisions).expect("decision document")
+    }
+    fn doc(&self) -> Value {
+        serde_json::from_slice(&self.bytes()).expect("decision document JSON")
+    }
+    fn kv(&self, key: &str) -> String {
+        let prefix = format!("{key}=");
+        self.stdout
+            .lines()
+            .find_map(|l| l.strip_prefix(&prefix))
+            .unwrap_or_else(|| panic!("{key} missing on stdout: {}", self.stdout))
+            .to_string()
+    }
+}
+
+/// The paths one `decide` run named `tag` uses (nothing is created). The names
+/// carry a `dc-` prefix because the command line scrubs the file names and
+/// stems of its paths out of its error text.
+fn planned(sb: &Sandbox, tag: &str) -> Decide {
+    Decide {
+        success: false,
+        stdout: String::new(),
+        stderr: String::new(),
+        workspace: sb.path(&format!("dc-{tag}.duckdb")),
+        decisions: sb.path(&format!("dc-{tag}.decisions.json")),
+    }
+}
+
+fn decide_args(snapshot: &Path, root: &Path, d: &Decide) -> Vec<OsString> {
+    vec![
+        "decide".into(),
+        "--snapshot".into(),
+        snapshot.into(),
+        "--root".into(),
+        root.into(),
+        "--workspace".into(),
+        d.workspace.clone().into(),
+        "--decisions".into(),
+        d.decisions.clone().into(),
+    ]
+}
+
+fn decide_with(sb: &Sandbox, tag: &str, snapshot: &[u8], root: &Path) -> Decide {
+    let snap = sb.path(&format!("dc-{tag}.input.json"));
+    fs::write(&snap, snapshot).expect("write snapshot");
+    let mut d = planned(sb, tag);
+    let out = run(decide_args(&snap, root, &d), &sb.dir);
+    d.success = out.status.success();
+    d.stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    d.stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    d
+}
+
+fn decide(sb: &Sandbox, tag: &str, snapshot: &[u8]) -> Decide {
+    decide_with(sb, tag, snapshot, &repo(SYNTHETIC_ROOT))
+}
+
+/// (success, stderr, SI bytes, manifest) of one `export-sie` run.
+struct Export {
+    success: bool,
+    stderr: String,
+    si: Option<Vec<u8>>,
+    manifest: Option<Value>,
+}
+
+fn export_with(sb: &Sandbox, tag: &str, snapshot: &[u8], root: &Path) -> Export {
+    let snap = sb.path(&format!("ex-{tag}.input.json"));
+    fs::write(&snap, snapshot).expect("write snapshot");
+    let out_path = sb.path(&format!("ex-{tag}.SI"));
+    let manifest_path = sb.path(&format!("ex-{tag}.manifest.json"));
+    let out = run(
+        [
+            OsStr::new("export-sie"),
+            OsStr::new("--snapshot"),
+            snap.as_os_str(),
+            OsStr::new("--root"),
+            root.as_os_str(),
+            OsStr::new("--workspace"),
+            sb.path(&format!("ex-{tag}.duckdb")).as_os_str(),
+            OsStr::new("--out"),
+            out_path.as_os_str(),
+            OsStr::new("--manifest"),
+            manifest_path.as_os_str(),
+            OsStr::new("--generated-on"),
+            OsStr::new("2026-09-10"),
+        ],
+        &sb.dir,
+    );
+    Export {
+        success: out.status.success(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        si: fs::read(&out_path).ok(),
+        manifest: fs::read(&manifest_path)
+            .ok()
+            .map(|b| serde_json::from_slice(&b).expect("manifest JSON")),
+    }
+}
+
+/// (date, text, lines as (account, signed öre)) of one `#VER`.
+type VoucherView = (String, String, Vec<(String, i64)>);
+
+/// The vouchers of an SI file by voucher number.
+fn vouchers_by_number(si: &[u8]) -> BTreeMap<String, VoucherView> {
+    let text = decode_sie_bytes(si.to_vec());
+    parse_vouchers(&text)
+        .vouchers
+        .iter()
+        .map(|v| {
+            (
+                v.number.clone(),
+                (
+                    v.date.clone(),
+                    v.text.clone().unwrap_or_default(),
+                    v.rows
+                        .iter()
+                        .map(|t| (t.account.clone(), t.amount.0))
+                        .collect(),
+                ),
+            )
+        })
+        .collect()
+}
+
+fn rows(doc: &Value) -> &Vec<Value> {
+    doc["body"]["rows"].as_array().expect("rows")
+}
+
+fn row<'a>(doc: &'a Value, source_key: &str) -> &'a Value {
+    rows(doc)
+        .iter()
+        .find(|r| r["source_key"] == source_key)
+        .unwrap_or_else(|| panic!("{source_key} not in the decision document"))
+}
+
+/// An amount of the document: a string of digits with exactly two decimals,
+/// never negative.
+fn ore(v: &Value) -> i64 {
+    let text = v.as_str().unwrap_or_else(|| panic!("{v} is not a string"));
+    let (kronor, decimals) = text.split_once('.').expect("a decimal point");
+    assert!(
+        !kronor.is_empty()
+            && kronor.bytes().all(|b| b.is_ascii_digit())
+            && decimals.len() == 2
+            && decimals.bytes().all(|b| b.is_ascii_digit()),
+        "{text} is not an exact amount with two decimals"
+    );
+    Ore::parse(text).expect("amount").0
+}
+
+fn lines(row: &Value) -> &Vec<Value> {
+    row["decision"]["lines"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{row} has no decision"))
+}
+
+/// (account, signed öre) per line: debit +, credit −, as the SI file writes it.
+fn signed_lines(row: &Value) -> Vec<(String, i64)> {
+    lines(row)
+        .iter()
+        .map(|l| {
+            (
+                l["account"].as_str().expect("account").to_string(),
+                ore(&l["debit"]) - ore(&l["credit"]),
+            )
+        })
+        .collect()
+}
+
+/// SHA-256 through DuckDB (the crate has no hashing dependency).
+struct Sha256(Workspace);
+
+impl Sha256 {
+    fn new(sb: &Sandbox) -> Self {
+        Self(Workspace::create(&sb.path("dc-sha256-helper.duckdb")).expect("helper workspace"))
+    }
+    fn hex(&self, bytes: &[u8]) -> String {
+        self.0.sha256_hex(bytes).expect("sha256")
+    }
+}
+
+/// The canonical form the contract names, written here independently of the
+/// engine: keys sorted, no whitespace, UTF-8 without ASCII escaping.
+fn canonical(value: &Value, out: &mut Vec<u8>) {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map.keys().collect();
+            keys.sort();
+            out.push(b'{');
+            for (i, key) in keys.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                out.extend(serde_json::to_vec(key).expect("key"));
+                out.push(b':');
+                canonical(&map[key.as_str()], out);
+            }
+            out.push(b'}');
+        }
+        Value::Array(items) => {
+            out.push(b'[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(b',');
+                }
+                canonical(item, out);
+            }
+            out.push(b']');
+        }
+        scalar => out.extend(serde_json::to_vec(scalar).expect("scalar")),
+    }
+}
+
+fn canonical_bytes(value: &Value) -> Vec<u8> {
+    let mut out = Vec::new();
+    canonical(value, &mut out);
+    out
+}
+
+fn edit_json(path: &Path, edit: impl FnOnce(&mut Value)) {
+    let mut v: Value = serde_json::from_slice(&fs::read(path).expect("read json")).expect("json");
+    edit(&mut v);
+    fs::write(path, serde_json::to_vec_pretty(&v).expect("serialise")).expect("write json");
+}
+
+fn masterdata_file(root: &Path, prefix: &str) -> PathBuf {
+    fs::read_dir(root)
+        .expect("masterdata root")
+        .map(|e| e.expect("entry").path())
+        .find(|p| {
+            p.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|n| n.starts_with(prefix))
+        })
+        .expect("masterdata file")
+}
+
+/// Every snapshot the agreement and balance proofs run on: name and bytes.
+fn exporting_snapshots() -> Vec<(&'static str, Vec<u8>)> {
+    let mut invoice = testgarden();
+    set_method(&mut invoice, "invoice");
+    // The sums agree, but the VAT is not 25 % of the net amount.
+    let mut odd_vat = r2();
+    odd_vat["vat_amount"] = "2999.00".into();
+    odd_vat["total_amount"] = "14999.00".into();
+    vec![
+        ("testgarden-cash", testgarden_bytes()),
+        ("testgarden-invoice", to_bytes(&invoice)),
+        ("mini-cash", mini(|_| {})),
+        ("mini-invoice", mini(|v| set_method(v, "invoice"))),
+        (
+            "mini-blocking",
+            mini(|v| v["receipts"] = json!([r1(), odd_vat])),
+        ),
+        (
+            "mini-not-vat-registered",
+            mini(|v| v["entity"]["accounting_profile"]["vat_registered"] = "no".into()),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------
+// K1 — the command boundary
+// ---------------------------------------------------------------------------
+
+// K1. Two independent runs of the same input give a byte-identical decision
+// document and stdout — also when the masterdata is a byte-identical copy in
+// another directory and the snapshot differs only in `generated_at`.
+#[test]
+fn k01_same_input_gives_the_same_decision_document_in_independent_runs() {
+    let sb = Sandbox::new("k01-determinism");
+    for (tag, raw) in [("full", testgarden_bytes()), ("mini", mini(|_| {}))] {
+        let a = decide(&sb, &format!("{tag}-a"), &raw).ok();
+        let b = decide(&sb, &format!("{tag}-b"), &raw).ok();
+        assert_eq!(a.bytes(), b.bytes(), "{tag}: the document");
+        assert_eq!(a.stdout, b.stdout, "{tag}: stdout");
+
+        let copy = sb.masterdata_copy(&format!("md-{tag}"));
+        let mut later: Value = serde_json::from_slice(&raw).expect("json");
+        later["generated_at"] = "2027-01-01T00:00:00+01:00".into();
+        let c = decide_with(&sb, &format!("{tag}-c"), &to_bytes(&later), &copy).ok();
+        assert_eq!(a.bytes(), c.bytes(), "{tag}: another time, another place");
+        assert_eq!(a.stdout, c.stdout, "{tag}: stdout");
+    }
+}
+
+// K1. The document is canonical JSON and nothing in it is a clock, a path or
+// a float: the file is the canonical form of what it parses to plus one line
+// feed, and every number in it is an integer.
+#[test]
+fn k01_the_document_is_canonical_json_without_floats() {
+    fn assert_no_float(v: &Value, path: &str) {
+        match v {
+            Value::Number(n) => assert!(n.is_i64() || n.is_u64(), "{path} is a float: {n}"),
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    assert_no_float(item, &format!("{path}[{i}]"));
+                }
+            }
+            Value::Object(map) => {
+                for (k, item) in map {
+                    assert_no_float(item, &format!("{path}.{k}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    let sb = Sandbox::new("k01-canonical");
+    let d = decide(&sb, "run", &testgarden_bytes()).ok();
+    let bytes = d.bytes();
+    let doc = d.doc();
+    let mut expected = canonical_bytes(&doc);
+    expected.push(b'\n');
+    assert_eq!(bytes, expected, "the file is its own canonical form");
+    assert_no_float(&doc, "$");
+    let text = String::from_utf8(bytes).expect("utf8");
+    assert!(!text.contains("generated_at"), "no clock");
+    let dir = sb.dir.to_string_lossy().replace('\\', "\\\\");
+    assert!(!text.contains(dir.as_str()), "no path");
+}
+
+// K1. An existing file at the decision document's path is refused and left as
+// it was (`create_new`); an existing file at the workspace path is refused and
+// no document is written.
+#[test]
+fn k01_existing_files_are_refused_and_left_as_they_were() {
+    let sb = Sandbox::new("k01-existing");
+    let placeholder = b"placeholder - an existing file\n";
+
+    fs::write(planned(&sb, "doc").decisions, placeholder).expect("placeholder");
+    let snap = sb.path("dc-doc.input.json");
+    fs::write(&snap, mini(|_| {})).expect("snapshot");
+    let d = planned(&sb, "doc");
+    let out = run(decide_args(&snap, &repo(SYNTHETIC_ROOT), &d), &sb.dir);
+    assert!(!out.status.success() && out.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.starts_with("decide refused [OUTPUT_REFUSED]: could not create the output file: "),
+        "{stderr}"
+    );
+    assert_eq!(fs::read(&d.decisions).expect("placeholder"), placeholder);
+
+    fs::write(planned(&sb, "ws").workspace, placeholder).expect("placeholder");
+    let d = decide(&sb, "ws", &mini(|_| {})).refused("WORKSPACE_REFUSED");
+    assert!(
+        d.stderr
+            .contains("the workspace already exists — refusing to reuse or overwrite it"),
+        "{}",
+        d.stderr
+    );
+    assert_eq!(fs::read(&d.workspace).expect("placeholder"), placeholder);
+}
+
+// K1. An unknown option, a missing option and a repeated option are refused
+// with the usage line; nothing is written.
+#[test]
+fn k01_wrong_options_are_refused_and_nothing_is_written() {
+    let sb = Sandbox::new("k01-options");
+    let snap = sb.path("dc-input.json");
+    fs::write(&snap, mini(|_| {})).expect("snapshot");
+    let d = planned(&sb, "run");
+    let good = decide_args(&snap, &repo(SYNTHETIC_ROOT), &d);
+
+    let mut unknown = good.clone();
+    unknown.push("--generated-on".into());
+    unknown.push("2026-09-10".into());
+    let missing: Vec<OsString> = good[..7].to_vec();
+    let mut repeated = good.clone();
+    repeated.push("--decisions".into());
+    repeated.push(d.decisions.clone().into());
+
+    for (what, args) in [
+        ("unknown", unknown),
+        ("missing", missing),
+        ("repeated", repeated),
+    ] {
+        let out = run(args, &sb.dir);
+        assert!(!out.status.success(), "{what}");
+        assert!(out.stdout.is_empty(), "{what}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("usage: sieverk decide --snapshot"),
+            "{what}: {stderr}"
+        );
+        assert!(!d.workspace.exists() && !d.decisions.exists(), "{what}");
+    }
+}
+
+// K1 / K5. A refusal of the whole run carries a stable code in a fixed place,
+// prints nothing on stdout and writes no decision document. Three of them:
+// a structurally broken row (the snapshot is rejected as a whole), masterdata
+// that does not load (no workspace is created), and a snapshot without an
+// accounting identity and fiscal period (schema 1.1).
+#[test]
+fn k01_a_refusal_of_the_whole_run_carries_a_stable_code() {
+    let sb = Sandbox::new("k01-refusals");
+
+    let mut broken_sum = r2();
+    broken_sum["total_amount"] = "15000.01".into();
+    let raw = mini(|v| v["receipts"] = json!([r1(), broken_sum]));
+    let d = decide(&sb, "row", &raw).refused("SNAPSHOT_REJECTED");
+    assert!(
+        d.stderr.starts_with(
+            "decide refused [SNAPSHOT_REJECTED]: ingest failed: snapshot rejected: \
+             receipts[1].net_amount: receipt:102 "
+        ),
+        "{}",
+        d.stderr
+    );
+
+    let root = sb.masterdata_copy("md-inactive");
+    edit_json(&masterdata_file(&root, "chart-"), |v| {
+        let account = v["accounts"]
+            .as_array_mut()
+            .expect("accounts")
+            .iter_mut()
+            .find(|a| a["number"] == "4470")
+            .expect("4470");
+        account["roles"]["active"] = false.into();
+    });
+    let d = decide_with(&sb, "masterdata", &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+    assert!(
+        d.stderr.contains("account 4470 is inactive"),
+        "{}",
+        d.stderr
+    );
+    assert!(!d.workspace.exists(), "no workspace is created");
+
+    let old = fs::read(repo("fixtures/snapshots/testgarden-2026-1.1.json")).expect("fixture");
+    let d = decide(&sb, "context", &old).refused("EXPORT_CONTEXT_REFUSED");
+    assert_eq!(
+        d.stderr.trim_end(),
+        "decide refused [EXPORT_CONTEXT_REFUSED]: the snapshot carries no accounting identity"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// K2 — balanced, exact, from the source row, and the same as the SI file
+// ---------------------------------------------------------------------------
+
+// K2. Every decision balances: the debit lines and the credit lines both sum
+// to the totals the decision states, the totals are equal, each line has
+// exactly one positive side, and every amount is an exact decimal string.
+#[test]
+fn k02_every_decision_balances_in_exact_decimal_strings() {
+    let sb = Sandbox::new("k02-balance");
+    let mut decisions = 0;
+    for (tag, raw) in exporting_snapshots() {
+        let doc = decide(&sb, tag, &raw).ok().doc();
+        for r in rows(&doc) {
+            if r["outcome"] != "decision" {
+                continue;
+            }
+            decisions += 1;
+            let key = &r["source_key"];
+            let (mut debit, mut credit) = (0i64, 0i64);
+            for (i, l) in lines(r).iter().enumerate() {
+                assert_eq!(l["line_no"], i, "{tag} {key}: line order");
+                let (d, c) = (ore(&l["debit"]), ore(&l["credit"]));
+                assert!((d > 0) != (c > 0), "{tag} {key}: one side per line: {l}");
+                debit += d;
+                credit += c;
+            }
+            assert_eq!(debit, credit, "{tag} {key}: debit = credit");
+            assert_eq!(ore(&r["decision"]["debit_total"]), debit, "{tag} {key}");
+            assert_eq!(ore(&r["decision"]["credit_total"]), credit, "{tag} {key}");
+        }
+    }
+    assert_eq!(decisions, 4 + 4 + 3 + 3 + 2, "decisions checked");
+}
+
+// K2. Every line's amount is one amount of its source row, exactly as the
+// snapshot states it, and the line says which: a receipt's cost is its net
+// amount, its input VAT its VAT amount and its counter line its total; an
+// income's counter line is the amount including VAT, its revenue the amount
+// excluding VAT and its output VAT the VAT amount.
+#[test]
+fn k02_every_line_amount_is_an_amount_of_its_source_row() {
+    let sb = Sandbox::new("k02-source");
+    let expected: BTreeMap<(&str, &str), (&str, &str)> = [
+        (("receipt", "expense"), ("net_amount", "debit")),
+        (("receipt", "input_vat"), ("vat_amount", "debit")),
+        (("receipt", "counter"), ("total_amount", "credit")),
+        (("income", "counter"), ("amount_inc_vat", "debit")),
+        (("income", "income"), ("amount_ex_vat", "credit")),
+        (("income", "output_vat"), ("vat_amount", "credit")),
+    ]
+    .into_iter()
+    .collect();
+    let mut checked = 0;
+    for (tag, raw) in exporting_snapshots() {
+        let snapshot: Value = serde_json::from_slice(&raw).expect("json");
+        let doc = decide(&sb, tag, &raw).ok().doc();
+        for r in rows(&doc) {
+            if r["outcome"] != "decision" {
+                continue;
+            }
+            let key = r["source_key"].as_str().expect("source_key");
+            let source = r["source"].as_str().expect("source");
+            let kind = if source == "receipt" {
+                "receipts"
+            } else {
+                "income_entries"
+            };
+            let source_row = snapshot[kind]
+                .as_array()
+                .expect("rows")
+                .iter()
+                .find(|s| s["source_key"] == key)
+                .expect("the source row");
+            for l in lines(r) {
+                let role = l["role"].as_str().expect("role");
+                let (field, side) = expected[&(source, role)];
+                assert_eq!(l["amount_source"], field, "{tag} {key} {role}");
+                assert_eq!(l[side], source_row[field], "{tag} {key} {role}: the amount");
+                let other = if side == "debit" { "credit" } else { "debit" };
+                assert_eq!(l[other], "0.00", "{tag} {key} {role}");
+                checked += 1;
+            }
+        }
+    }
+    assert_eq!(checked, 16 * 3, "lines checked");
+}
+
+// K2 / K9. Every line names the rule that gave it, and the rule's account in
+// the masterdata is the line's account; the ruleset version and status stand
+// on every line. Read against the masterdata files themselves.
+#[test]
+fn k02_every_line_names_the_rule_that_gave_its_account() {
+    let sb = Sandbox::new("k02-rules");
+    let root = repo(SYNTHETIC_ROOT);
+    let load = |prefix: &str| -> Value {
+        serde_json::from_slice(&fs::read(masterdata_file(&root, prefix)).expect("md")).expect("md")
+    };
+    let (ruleset, vat, counter) = (
+        load("ruleset-"),
+        load("vat-rules-"),
+        load("counter-accounts-"),
+    );
+    let doc = decide(&sb, "run", &testgarden_bytes()).ok().doc();
+    let mut checked = 0;
+    for r in rows(&doc) {
+        if r["outcome"] != "decision" {
+            continue;
+        }
+        let decision = &r["decision"];
+        for l in lines(r) {
+            let kind = l["rule_kind"].as_str().expect("rule_kind");
+            let account = match kind {
+                "accounting_case" => {
+                    assert_eq!(l["rule_id"], decision["rule_case_id"]);
+                    ruleset["cases"]
+                        .as_array()
+                        .expect("cases")
+                        .iter()
+                        .find(|c| c["case_id"] == l["rule_id"])
+                        .expect("the rule case")["account"]
+                        .clone()
+                }
+                "vat_rule" => {
+                    assert_eq!(l["rule_id"], decision["vat_rule_id"]);
+                    vat["rules"]
+                        .as_array()
+                        .expect("rules")
+                        .iter()
+                        .find(|c| c["id"] == l["rule_id"])
+                        .expect("the VAT rule")["vat_account"]
+                        .clone()
+                }
+                "counter_rule" => {
+                    assert!(l["rule_id"].is_null(), "a counter row has no id");
+                    let named = &decision["counter_rule"];
+                    counter["rows"]
+                        .as_array()
+                        .expect("rows")
+                        .iter()
+                        .find(|c| {
+                            c["source"] == named["source"]
+                                && c["key"] == named["key"]
+                                && c["bookkeeping_method"] == named["bookkeeping_method"]
+                        })
+                        .expect("the counter row")["account"]
+                        .clone()
+                }
+                other => panic!("unexpected rule kind {other}"),
+            };
+            assert_eq!(l["account"], account, "{}: {kind}", r["source_key"]);
+            assert_eq!(l["ruleset_version"], ruleset["ruleset_version"]);
+            assert_eq!(l["ruleset_status"], ruleset["review_status"]);
+            let expected_kind = match l["role"].as_str().expect("role") {
+                "expense" | "income" => "accounting_case",
+                "input_vat" | "output_vat" => "vat_rule",
+                "counter" => "counter_rule",
+                other => panic!("unexpected role {other}"),
+            };
+            assert_eq!(kind, expected_kind);
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 12);
+    let receipt_1 = &row(&doc, "receipt:1")["decision"];
+    assert_eq!(receipt_1["rule_case_id"], "bransle.default");
+    assert_eq!(
+        receipt_1["counter_rule"],
+        json!({"bookkeeping_method": null, "key": "company_account", "source": "receipt"})
+    );
+}
+
+// K2 / K3 / K5. ONE decision path: on every snapshot that exports, the rows
+// with a decision are exactly the rows `export-sie` writes a voucher for, with
+// the same lines in the same order, the same date and the same text; every
+// other row is a stop whose code is the manifest's exclusion reason, with the
+// same finding codes; and both commands name the same run.
+#[test]
+fn k02_decisions_and_the_vouchers_of_export_sie_agree_line_for_line() {
+    let sb = Sandbox::new("k02-agree");
+    let (mut vouchers_seen, mut stops_seen) = (0, 0);
+    for (tag, raw) in exporting_snapshots() {
+        let d = decide(&sb, tag, &raw).ok();
+        let doc = d.doc();
+        let e = export_with(&sb, tag, &raw, &repo(SYNTHETIC_ROOT));
+        assert!(e.success, "{tag}: {}", e.stderr);
+        let manifest = e.manifest.expect("manifest");
+        let vouchers = vouchers_by_number(&e.si.expect("SI file"));
+
+        assert_eq!(
+            doc["provenance"]["decision_sha256"], manifest["decision_sha256"],
+            "{tag}"
+        );
+        assert_eq!(
+            doc["provenance"]["snapshot_sha256"], manifest["snapshot_sha256"],
+            "{tag}"
+        );
+        let cases = manifest["cases"].as_array().expect("cases");
+        assert_eq!(rows(&doc).len(), cases.len(), "{tag}: every row once");
+        for (r, c) in rows(&doc).iter().zip(cases) {
+            let key = &r["source_key"];
+            assert_eq!(r["source_key"], c["source_key"], "{tag}");
+            assert_eq!(r["case_seq"], c["case_seq"], "{tag} {key}");
+            assert_eq!(r["source"], c["source"], "{tag} {key}");
+            let codes: Vec<Value> = r["findings"]
+                .as_array()
+                .expect("findings")
+                .iter()
+                .map(|f| f["code"].clone())
+                .collect();
+            assert_eq!(Value::Array(codes), c["finding_codes"], "{tag} {key}");
+            if c["outcome"] == "voucher" {
+                let no = c["ver_no"].as_u64().expect("ver_no").to_string();
+                let (date, text, voucher_lines) = &vouchers[&no];
+                assert_eq!(r["outcome"], "decision", "{tag} {key}");
+                assert_eq!(&signed_lines(r), voucher_lines, "{tag} {key}: lines");
+                let day = r["decision"]["booking_date"].as_str().expect("date");
+                assert_eq!(&day.replace('-', ""), date, "{tag} {key}: date");
+                assert_eq!(r["decision"]["text"], text.as_str(), "{tag} {key}: text");
+                assert_eq!(r["decision"]["status"], c["status"], "{tag} {key}");
+                assert_eq!(
+                    ore(&r["decision"]["debit_total"]),
+                    c["amount_ore"].as_i64().expect("amount"),
+                    "{tag} {key}: the manifest's amount"
+                );
+                vouchers_seen += 1;
+            } else {
+                assert_eq!(r["outcome"], "stop", "{tag} {key}");
+                assert_eq!(r["stop"]["code"], c["reason"], "{tag} {key}");
+                assert!(r["decision"].is_null(), "{tag} {key}");
+                stops_seen += 1;
+            }
+        }
+        let summary = &doc["body"]["summary"];
+        assert_eq!(summary["rows"], manifest["summary"]["cases"], "{tag}");
+        assert_eq!(
+            summary["decisions"], manifest["summary"]["vouchers"],
+            "{tag}"
+        );
+        assert_eq!(summary["stops"], manifest["summary"]["excluded"], "{tag}");
+    }
+    assert_eq!(vouchers_seen, 16);
+    assert_eq!(stops_seen, 23 + 23 + 1 + 3);
+
+    // And where `export-sie` refuses a snapshot for what it lacks, so does `decide`.
+    for name in ["minimal-1.0.json", "minimal-1.1.json"] {
+        let raw = fs::read(repo("fixtures/snapshots").join(name)).expect("fixture");
+        let tag = name.replace('.', "-");
+        let e = export_with(&sb, &tag, &raw, &repo(SYNTHETIC_ROOT));
+        assert!(!e.success && e.si.is_none(), "{name}");
+        let d = decide(&sb, &tag, &raw).refused("EXPORT_CONTEXT_REFUSED");
+        assert!(
+            d.stderr
+                .trim_end()
+                .ends_with(&format!("]: {}", e.stderr.trim_end())),
+            "{name}: {} / {}",
+            d.stderr,
+            e.stderr
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K5 / K6 — a row without a decision is a stop, never an omission
+// ---------------------------------------------------------------------------
+
+// K5 / K6. Every source row is in the document exactly once, in snapshot
+// order, as a decision or as a stop with one of the six codes; the summary
+// counts them. Synthetic Testgården: 4 decisions, 23 stops.
+#[test]
+fn k05_every_source_row_is_a_decision_or_a_stop_never_an_omission() {
+    let sb = Sandbox::new("k05-rows");
+    let raw = testgarden_bytes();
+    let snapshot = testgarden();
+    let d = decide(&sb, "run", &raw).ok();
+    let doc = d.doc();
+    let expected: Vec<Value> = ["receipts", "income_entries"]
+        .iter()
+        .flat_map(|kind| snapshot[*kind].as_array().expect("rows").iter())
+        .map(|r| r["source_key"].clone())
+        .collect();
+    let found: Vec<Value> = rows(&doc).iter().map(|r| r["source_key"].clone()).collect();
+    assert_eq!(found, expected);
+    assert_eq!(found.len(), 27);
+
+    let mut by_code: BTreeMap<String, u64> =
+        STOP_CODES.iter().map(|c| (c.to_string(), 0)).collect();
+    let mut decisions = 0;
+    for (i, r) in rows(&doc).iter().enumerate() {
+        assert_eq!(r["case_seq"], i);
+        let mut keys: Vec<&str> = r
+            .as_object()
+            .expect("row")
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "case_seq",
+                "decision",
+                "findings",
+                "outcome",
+                "source",
+                "source_key",
+                "stop"
+            ]
+        );
+        match r["outcome"].as_str().expect("outcome") {
+            "decision" => {
+                assert!(r["stop"].is_null() && r["decision"].is_object(), "{r}");
+                decisions += 1;
+            }
+            "stop" => {
+                assert!(r["decision"].is_null() && r["stop"].is_object(), "{r}");
+                let code = r["stop"]["code"].as_str().expect("code");
+                *by_code
+                    .get_mut(code)
+                    .unwrap_or_else(|| panic!("unknown stop code {code}")) += 1;
+            }
+            other => panic!("unexpected outcome {other}"),
+        }
+    }
+    assert_eq!(decisions, 4);
+    let summary = &doc["body"]["summary"];
+    assert_eq!(summary["rows"], 27);
+    assert_eq!(summary["decisions"], 4);
+    assert_eq!(summary["stops"], 23);
+    assert_eq!(summary["stops_by_code"], json!(by_code));
+    assert_eq!(d.kv("rows"), "27");
+    assert_eq!(d.kv("decisions"), "4");
+    assert_eq!(d.kv("stops"), "23");
+}
+
+// K5 / K6. The stops say why, in codes: a blocking finding stops only its own
+// row and the row lists its findings with their severity; an entity that is
+// not registered for VAT gets a stop on every row. A stop carries no day.
+#[test]
+fn k05_a_stop_carries_its_code_and_the_rows_findings() {
+    let sb = Sandbox::new("k05-stops");
+    let mut odd_vat = r2();
+    odd_vat["vat_amount"] = "2999.00".into();
+    odd_vat["total_amount"] = "14999.00".into();
+    let doc = decide(
+        &sb,
+        "blocking",
+        &mini(|v| v["receipts"] = json!([r1(), odd_vat])),
+    )
+    .ok()
+    .doc();
+    let stopped = row(&doc, "receipt:102");
+    assert_eq!(
+        stopped["stop"],
+        json!({"booking_date": null, "booking_date_rule": null, "code": "BLOCKING_FINDINGS"})
+    );
+    assert_eq!(
+        stopped["findings"],
+        json!([
+            {"code": "VAT_MISMATCH", "severity": "blocking"},
+            {"code": "MISSING_EVIDENCE", "severity": "warning"}
+        ])
+    );
+    assert_eq!(row(&doc, "receipt:101")["outcome"], "decision");
+    assert_eq!(row(&doc, "income:201")["outcome"], "decision");
+    // A warning alone stops nothing: the decided rows carry theirs.
+    assert_eq!(
+        row(&doc, "receipt:101")["findings"],
+        json!([{"code": "MISSING_EVIDENCE", "severity": "warning"}])
+    );
+
+    let raw = mini(|v| v["entity"]["accounting_profile"]["vat_registered"] = "no".into());
+    let doc = decide(&sb, "vat", &raw).ok().doc();
+    for key in ["receipt:101", "receipt:102", "income:201"] {
+        assert_eq!(
+            row(&doc, key)["stop"]["code"],
+            "ENTITY_NOT_VAT_REGISTERED",
+            "{key}"
+        );
+    }
+    assert_eq!(doc["body"]["summary"]["decisions"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// K6 — draft rules
+// ---------------------------------------------------------------------------
+
+// K6. The tracked synthetic masterdata is DRAFT, and the document never
+// presents a decision from it as approved: the masterdata block and every line
+// say `draft`, stdout says `draft`, and no decision is `Automatic`.
+#[test]
+fn k06_a_decision_from_draft_rules_says_draft_on_every_line() {
+    let sb = Sandbox::new("k06-draft");
+    let d = decide(&sb, "run", &testgarden_bytes()).ok();
+    let doc = d.doc();
+    assert_eq!(doc["body"]["masterdata"]["ruleset_status"], "draft");
+    assert_eq!(d.kv("ruleset_status"), "draft");
+    let mut checked = 0;
+    for r in rows(&doc) {
+        if r["outcome"] != "decision" {
+            continue;
+        }
+        assert_eq!(r["decision"]["status"], "Conditional", "{r}");
+        for l in lines(r) {
+            assert_eq!(l["ruleset_status"], "draft", "{l}");
+            assert_eq!(l["ruleset_version"], "2026.1", "{l}");
+            checked += 1;
+        }
+    }
+    assert_eq!(checked, 12);
+    let text = String::from_utf8(d.bytes()).expect("utf8");
+    assert!(!text.contains("approved"), "nothing here is approved");
+}
+
+// ---------------------------------------------------------------------------
+// K7 — free text
+// ---------------------------------------------------------------------------
+
+// K7. The customer's free text never reaches the decision document, stdout or
+// stderr: none of seven free-text values, the legal name or the business
+// identifier. A receipt with a free-text category is a stop, and the text of
+// every decision is a category or income type of the masterdata.
+#[test]
+fn k07_customer_free_text_never_reaches_the_decision_document() {
+    const FREE_TEXT: [&str; 7] = [
+        "FREETEXT-CATEGORY-4711",
+        "SECRET-VENDOR-8842",
+        "SECRET-NOTE-5519",
+        "SECRET-BUYER-3307",
+        "SECRET-DESCRIPTION-6621",
+        "SECRET-INVOICE-9917",
+        "SECRET-DISPLAY-NAME-1203",
+    ];
+    let sb = Sandbox::new("k07");
+    let free = receipt(
+        103,
+        "FREETEXT-CATEGORY-4711 bought for the neighbour",
+        "2026-07-02",
+        "400.00",
+        "100.00",
+        "500.00",
+    );
+    let raw = mini(|v| {
+        v["entity"]["display_name"] = "SECRET-DISPLAY-NAME-1203".into();
+        let mut first = r1();
+        first["vendor"] = "SECRET-VENDOR-8842".into();
+        first["note"] = "SECRET-NOTE-5519".into();
+        v["receipts"] = json!([first, r2(), free]);
+        v["income_entries"][0]["buyer_name"] = "SECRET-BUYER-3307".into();
+        v["income_entries"][0]["description"] = "SECRET-DESCRIPTION-6621".into();
+        v["income_entries"][0]["invoice_number"] = "SECRET-INVOICE-9917".into();
+    });
+    let snapshot: Value = serde_json::from_slice(&raw).expect("json");
+    let identity = &snapshot["entity"]["accounting_identity"];
+    let legal_name = identity["legal_name"].as_str().expect("legal name");
+    let identifier = identity["business_identifier"]
+        .as_str()
+        .expect("identifier");
+
+    let d = decide(&sb, "run", &raw).ok();
+    let doc = d.doc();
+    assert_eq!(
+        row(&doc, "receipt:103")["stop"]["code"],
+        "BLOCKING_FINDINGS"
+    );
+    let ruleset: Value = serde_json::from_slice(
+        &fs::read(masterdata_file(&repo(SYNTHETIC_ROOT), "ruleset-")).expect("ruleset"),
+    )
+    .expect("ruleset");
+    let names: Vec<&Value> = ruleset["cases"]
+        .as_array()
+        .expect("cases")
+        .iter()
+        .flat_map(|c| [&c["category"], &c["income_type"]])
+        .filter(|n| !n.is_null())
+        .collect();
+    for r in rows(&doc) {
+        if r["outcome"] == "decision" {
+            assert!(names.contains(&&r["decision"]["text"]), "{r}");
+        }
+    }
+
+    let text = String::from_utf8(d.bytes()).expect("utf8");
+    for needle in FREE_TEXT.iter().copied().chain([legal_name, identifier]) {
+        for (place, hay) in [
+            ("document", &text),
+            ("stdout", &d.stdout),
+            ("stderr", &d.stderr),
+        ] {
+            assert!(!hay.contains(needle), "{needle} in the {place}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// K8 — provenance
+// ---------------------------------------------------------------------------
+
+// K8. The provenance block is checkable from outside: `body_sha256` is the
+// SHA-256 of the canonical form of `body`, stdout's `decisions_sha256` and
+// `decisions_bytes` are those of the file, and the engine says what it is.
+#[test]
+fn k08_the_body_digest_and_the_file_digest_are_what_they_say() {
+    let sb = Sandbox::new("k08-digests");
+    let d = decide(&sb, "run", &testgarden_bytes()).ok();
+    let doc = d.doc();
+    let sha = Sha256::new(&sb);
+    let body = canonical_bytes(&doc["body"]);
+    assert_eq!(doc["provenance"]["body_sha256"], sha.hex(&body).as_str());
+    assert_eq!(d.kv("body_sha256"), sha.hex(&body));
+    let bytes = d.bytes();
+    assert_eq!(d.kv("decisions_sha256"), sha.hex(&bytes));
+    assert_eq!(d.kv("decisions_bytes"), bytes.len().to_string());
+
+    let engine = &doc["body"]["engine"];
+    assert_eq!(engine["name"], "SIEverk");
+    assert_eq!(engine["version"], env!("CARGO_PKG_VERSION"));
+    // The commit is stated only when the build was given one; never guessed.
+    match option_env!("SIEVERK_BUILD_COMMIT") {
+        Some(commit) if commit.len() == 40 => assert_eq!(engine["commit"], commit),
+        _ => assert!(engine["commit"].is_null(), "{engine}"),
+    }
+    assert_eq!(doc["body"]["masterdata"]["file_count"], 6);
+}
+
+// ---------------------------------------------------------------------------
+// K10 — one row alone
+// ---------------------------------------------------------------------------
+
+// K10. Every row gets the same row in the decision document alone in a
+// snapshot as in the full year — outcome, stop, findings, booking date, rule,
+// lines — except `case_seq`, its position. Synthetic Testgården, cash method,
+// draft rules; four of the 27 rows have lines.
+#[test]
+fn k10_every_row_alone_gets_the_same_row_as_in_the_full_year() {
+    let sb = Sandbox::new("k10");
+    let full = decide(&sb, "full", &testgarden_bytes()).ok().doc();
+    let snapshot = testgarden();
+    let mut compared = 0;
+    for kind in ["receipts", "income_entries"] {
+        for source_row in snapshot[kind].as_array().expect("rows") {
+            let key = source_row["source_key"].as_str().expect("source_key");
+            let mut one = testgarden();
+            one["receipts"] = json!([]);
+            one["income_entries"] = json!([]);
+            one[kind] = json!([source_row.clone()]);
+            let tag = key.replace(':', "-");
+            let alone = decide(&sb, &tag, &to_bytes(&one)).ok().doc();
+            assert_eq!(rows(&alone).len(), 1, "{key}");
+            let mut a = rows(&alone)[0].clone();
+            let mut b = row(&full, key).clone();
+            assert_eq!(a["case_seq"], 0, "{key}");
+            a["case_seq"] = Value::Null;
+            b["case_seq"] = Value::Null;
+            assert_eq!(a, b, "{key}");
+            compared += 1;
+        }
+    }
+    assert_eq!(compared, 27);
+}
+
+// ---------------------------------------------------------------------------
+// E3 — the rounding line
+// ---------------------------------------------------------------------------
+
+// E3. With a rounding account in the masterdata a receipt with öre rounding
+// gets a fourth line with the role `rounding`, on the side of the sign, and
+// the decision still balances; without one the row is a stop. Account 4470 as
+// rounding account is TEST ONLY (as in `tests/e3_real_bridge.rs`) — not an
+// accounting decision and not in any tracked masterdata.
+#[test]
+fn e3_a_rounding_line_balances_and_without_a_rounding_account_the_row_stops() {
+    let sb = Sandbox::new("e3");
+    let root = sb.masterdata_copy("md-rounding");
+    edit_json(&masterdata_file(&root, "counter-accounts-"), |v| {
+        v["rounding_account"] = "4470".into();
+    });
+    for (tag, rounding, total, side) in [
+        ("pos", "0.30", "1000.30", "debit"),
+        ("neg", "-0.30", "999.70", "credit"),
+    ] {
+        let mut rounded = r1();
+        rounded["rounding_amount"] = rounding.into();
+        rounded["total_amount"] = total.into();
+        let raw = mini(|v| v["receipts"] = json!([rounded, r2()]));
+
+        let doc = decide_with(&sb, tag, &raw, &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        let found = lines(r);
+        assert_eq!(found.len(), 4, "{tag}");
+        let fourth = &found[3];
+        assert_eq!(fourth["role"], "rounding", "{tag}");
+        assert_eq!(fourth["account"], "4470", "{tag}");
+        assert_eq!(fourth["rule_kind"], "rounding_account", "{tag}");
+        assert!(fourth["rule_id"].is_null(), "{tag}");
+        assert_eq!(fourth["amount_source"], "rounding_amount", "{tag}");
+        assert_eq!(fourth[side], "0.30", "{tag}");
+        assert_eq!(found[2]["credit"], total, "{tag}: the counter line");
+        assert_eq!(
+            r["decision"]["debit_total"], r["decision"]["credit_total"],
+            "{tag}"
+        );
+        assert_eq!(
+            signed_lines(r).iter().map(|l| l.1).sum::<i64>(),
+            0,
+            "{tag}: balanced"
+        );
+
+        // The tracked synthetic masterdata has no rounding account.
+        let doc = decide(&sb, &format!("{tag}-none"), &raw).ok().doc();
+        assert_eq!(
+            row(&doc, "receipt:101")["stop"]["code"],
+            "ROUNDING_NOT_IMPLEMENTED",
+            "{tag}"
+        );
+    }
+}
