@@ -44,6 +44,16 @@ the next gated drops (SV-03, SV-04) in SkogsKvitto's `docs/SIE-plan-2026-09.md`.
     cargo run -- ingest --snapshot fixtures/snapshots/testgarden-2026-1.1.json --workspace temp/testgarden.duckdb   # SV-02D
     cargo run -- inspect-workspace --workspace temp/testgarden.duckdb        # counts + digest + fingerprint, from DuckDB only
 
+## Requirement proofs (M1)
+
+`tests/m1_requirement_proofs.rs` holds the proof tests, on synthetic data
+only, for the engine properties that SkogsKvitto's ledger requirements K1–K11
+rest on. The file's own header is the authority: it lists what is proven and
+what is pinned per requirement, and what is not covered. Tests named
+`…documents_known_gap…` record what the engine does today where a requirement
+is not met or not decided — a fact, not a rule; when such a gap is closed on
+purpose the test is replaced by a proof of the new behaviour.
+
 ## Next
 
 In plan order only: accounting engine (SV-03) reading this workspace plus
