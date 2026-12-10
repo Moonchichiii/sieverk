@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -9,7 +9,9 @@ use chrono::NaiveDate;
 use sieverk::accounts::{parse_accounts, AccountData};
 use sieverk::chart::MasterdataError;
 use sieverk::completeness::completeness_report;
-use sieverk::decision::{decide_document, masterdata_identity, read_masterdata_files};
+use sieverk::decision::{
+    decide_document, masterdata_identity, read_masterdata_files, version_bytes,
+};
 use sieverk::decode_sie_bytes;
 use sieverk::engine::run_engine;
 use sieverk::export_context::VerifiedExportContext;
@@ -80,6 +82,24 @@ fn main() -> ExitCode {
                 }
             };
         }
+        // The engine's own statement of what it is (M2-DECIDE-02): one line of
+        // canonical JSON, nothing read and nothing written.
+        Some("version") => {
+            return match (argv.len(), version_bytes()) {
+                (1, Ok(bytes)) => match io::stdout().write_all(&bytes) {
+                    Ok(()) => ExitCode::SUCCESS,
+                    Err(_) => ExitCode::FAILURE,
+                },
+                (1, Err(_)) => {
+                    eprintln!("{}", withheld("version"));
+                    ExitCode::FAILURE
+                }
+                _ => {
+                    eprintln!("{VERSION_USAGE}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
         Some("decide") => {
             return match parse_decide_options(&argv[1..]) {
                 Ok(opts) => finish(decide(&opts)),
@@ -132,6 +152,7 @@ fn main() -> ExitCode {
             eprintln!("       sieverk inspect-workspace --workspace <file.duckdb>");
             eprintln!("{EXPORT_USAGE}");
             eprintln!("{DECIDE_USAGE}");
+            eprintln!("       {VERSION_USAGE}");
             return ExitCode::FAILURE;
         }
     };
@@ -663,6 +684,8 @@ fn export_sie(opts: &ExportOptions) -> Result<String, String> {
 const DECIDE_USAGE: &str = "usage: sieverk decide --snapshot <snapshot.json> \
 --root <generated-dir> --workspace <new.duckdb> --decisions <file.json>";
 
+const VERSION_USAGE: &str = "usage: sieverk version";
+
 /// The complete, explicit input of one `decide` run. No date and no identity:
 /// the decision document carries no clock and no name.
 #[derive(Debug)]
@@ -693,6 +716,68 @@ fn decide_refused(code: &str, detail: impl AsRef<str>) -> String {
     format!("decide refused [{code}]: {}", detail.as_ref())
 }
 
+/// The side file DuckDB keeps beside a database file: the same name with
+/// `.wal` appended.
+fn wal_path(workspace: &Path) -> PathBuf {
+    let mut name = workspace.as_os_str().to_os_string();
+    name.push(".wal");
+    PathBuf::from(name)
+}
+
+/// Whether two paths name the same file in the same directory. The files need
+/// not exist; their directories do, or the paths are compared as written.
+fn same_target(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    let dir = |p: &Path| match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => fs::canonicalize(d),
+        _ => fs::canonicalize("."),
+    };
+    match (a.file_name(), b.file_name(), dir(a), dir(b)) {
+        (Some(x), Some(y), Ok(da), Ok(db)) => {
+            da == db
+                && x.to_string_lossy()
+                    .eq_ignore_ascii_case(&y.to_string_lossy())
+        }
+        _ => false,
+    }
+}
+
+/// The work files of one `decide` run (M2-DECIDE-02). `decide` creates its
+/// workspace itself and refuses a path that exists, so the file at that path
+/// and DuckDB's side file beside it are this run's own and nobody else's.
+/// Unless the run is kept, dropping this removes exactly those two paths and
+/// nothing else: never the snapshot, the masterdata or a file that was there
+/// before the run.
+struct OwnWorkspace {
+    files: [PathBuf; 2],
+    keep: bool,
+}
+
+impl OwnWorkspace {
+    /// To be called after `Workspace::create` has succeeded on `workspace`.
+    fn of(workspace: &Path) -> Self {
+        Self {
+            files: [workspace.to_path_buf(), wal_path(workspace)],
+            keep: false,
+        }
+    }
+}
+
+impl Drop for OwnWorkspace {
+    fn drop(&mut self) {
+        if !self.keep {
+            for file in &self.files {
+                // A regular file only: never a directory, never through a link.
+                if fs::symlink_metadata(file).is_ok_and(|m| m.is_file()) {
+                    let _ = fs::remove_file(file);
+                }
+            }
+        }
+    }
+}
+
 /// `decide` (M2-DECIDE-01): the same path as `export-sie` up to the bound
 /// export context — snapshot read once → masterdata → new workspace →
 /// ingest_snapshot → engine (schema 3) → VerifiedExportContext::bind — and
@@ -701,6 +786,10 @@ fn decide_refused(code: &str, detail: impl AsRef<str>) -> String {
 /// written `create_new`. The masterdata's files are read before and after the
 /// load and must be the same bytes; their identity goes into the document.
 /// stdout carries evidence only.
+///
+/// M2-DECIDE-02: a refused run leaves no work data behind — the workspace this
+/// run created is removed again (`OwnWorkspace`). After a success it is left,
+/// as after `export-sie`.
 fn decide(opts: &DecideOptions) -> Result<String, String> {
     let roles = [
         Role::new(&opts.snapshot, "<snapshot>"),
@@ -739,7 +828,27 @@ fn decide(opts: &DecideOptions) -> Result<String, String> {
     }
     let workspace_refused =
         |e: WorkspaceError| decide_refused("WORKSPACE_REFUSED", workspace_error(&e, &roles));
-    let mut ws = Workspace::create(&opts.workspace).map_err(workspace_refused)?;
+    // Nothing of this run may share a path with its work files: the document
+    // is not written where the workspace or its side file lies, and a side
+    // file that is already there belongs to somebody else.
+    let wal = wal_path(&opts.workspace);
+    if same_target(&opts.decisions, &opts.workspace) || same_target(&opts.decisions, &wal) {
+        return Err(decide_refused(
+            "WORKSPACE_REFUSED",
+            "the workspace and the decision document need different paths",
+        ));
+    }
+    if fs::symlink_metadata(&wal).is_ok() {
+        return Err(decide_refused(
+            "WORKSPACE_REFUSED",
+            "a side file of the workspace already exists — refusing to reuse or overwrite it",
+        ));
+    }
+    let created = Workspace::create(&opts.workspace).map_err(workspace_refused)?;
+    // Declared before the workspace handle so that, on any refusal below, the
+    // handle is closed first and the files are removed after it.
+    let mut own = OwnWorkspace::of(&opts.workspace);
+    let mut ws = created;
     let ingested = ws.ingest_snapshot(&raw).map_err(|e| {
         decide_refused(
             "SNAPSHOT_REJECTED",
@@ -760,24 +869,29 @@ fn decide(opts: &DecideOptions) -> Result<String, String> {
     })?;
     let identity = masterdata_identity(&ws, &files).map_err(workspace_refused)?;
     // The refusal texts of `decide_document` are fixed; only the code is shown.
-    let document = decide_document(&ws, &masterdata, &context, &identity)
+    let document = decide_document(&ws, &masterdata, &context, &identity, &raw)
         .map_err(|e| decide_refused(e.code(), withheld("decision document")))?;
     let bytes = document
         .to_bytes()
         .map_err(|e| decide_refused(e.code(), withheld("decision document")))?;
     let decisions_sha256 = ws.sha256_hex(&bytes).map_err(workspace_refused)?;
+    // The workspace is closed before the document exists: a close that fails
+    // is a refusal, and a refusal leaves neither a document nor work data.
+    ws.close().map_err(workspace_refused)?;
     write_outputs(&[(&opts.decisions, &bytes)], &roles)
         .map_err(|e| decide_refused("OUTPUT_REFUSED", e))?;
-    ws.close().map_err(workspace_refused)?;
+    own.keep = true;
     let body = &document.body;
     Ok(format!(
         "snapshot_sha256={}\nmasterdata_sha256={}\ndecision_sha256={}\nengine_version={}\n\
+         engine_commit={}\n\
          ruleset_version={}\nruleset_status={}\nrows={}\ndecisions={}\nstops={}\n\
          body_sha256={}\ndecisions_bytes={}\ndecisions_sha256={}\n",
         document.provenance.snapshot_sha256,
         document.provenance.masterdata_sha256,
         evidence.run.decision_sha256,
         body.engine.version,
+        body.engine.commit.unwrap_or("unstated"),
         shaped(&body.masterdata.ruleset_version, is_version),
         shaped(&body.masterdata.ruleset_status, is_review_status),
         body.summary.rows,

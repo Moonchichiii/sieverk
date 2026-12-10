@@ -19,6 +19,13 @@
 //! decision that does not balance. No account, amount, date or rule is chosen,
 //! changed or repaired, and no clock, path or name enters the document.
 //!
+//! M2-DECIDE-02 adds two fingerprints per row, each with a versioned formula:
+//! the source fingerprint (the row exactly as the snapshot carries it) and the
+//! decision fingerprint (the booking's own content: key, day and lines). A
+//! fingerprint says whether two things are the same; it is never the identity
+//! of an economic event — that is the row's `source_key` and what it is booked
+//! for, which the ledger owns.
+//!
 //! The contract — every field, the stop codes, the canonical form and the
 //! determinism guarantees — is `docs/decisions-contract.md`.
 
@@ -28,6 +35,7 @@ use std::fs;
 use std::path::Path;
 
 use serde::Serialize;
+use serde_json::{json, Value};
 
 use crate::engine::{
     assess_cases, decide_cases, project_cases, AccountingDecision, CaseSource, DecisionStatus,
@@ -48,16 +56,129 @@ pub const DECISIONS_FORMAT: &str = "sieverk-decisions/1";
 /// The engine's name in the document (the `#PROGRAM` name of the SIE writer).
 pub const ENGINE_NAME: &str = "SIEverk";
 
+/// Format identifier of the output of the `version` command.
+pub const VERSION_FORMAT: &str = "sieverk-version/1";
+
+/// The formula of the source fingerprint. The name is part of what is hashed:
+/// another formula is another name, never a changed old one.
+pub const SOURCE_FINGERPRINT: &str = "sieverk-source-fingerprint/1";
+
+/// The formula of the decision fingerprint (see `SOURCE_FINGERPRINT`).
+pub const DECISION_FINGERPRINT: &str = "sieverk-decision-fingerprint/1";
+
+/// The shape of a commit id: 40 lowercase hex digits.
+pub const fn is_commit_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.len() != 40 {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if !(b.is_ascii_digit() || (b >= b'a' && b <= b'f')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// What the build stated in `SIEVERK_BUILD_COMMIT`. A value of another shape
+/// than a commit id does not compile: a build either states its commit exactly
+/// or states none, and never something in between.
+const BUILD_COMMIT: Option<&str> = match option_env!("SIEVERK_BUILD_COMMIT") {
+    None => None,
+    Some(commit) => {
+        assert!(
+            is_commit_id(commit),
+            "SIEVERK_BUILD_COMMIT must be exactly 40 lowercase hex digits"
+        );
+        Some(commit)
+    }
+};
+
 /// The commit this binary was built from — only when the build was given one
-/// in `SIEVERK_BUILD_COMMIT` (40 lowercase hex digits) at compile time. The
-/// engine never asks git and never guesses: without the variable, or with a
-/// value of another shape, there is no commit to state.
+/// in `SIEVERK_BUILD_COMMIT` at compile time. The engine never asks git and
+/// never guesses: without the variable there is no commit to state, and the
+/// document says `null`.
 pub fn engine_commit() -> Option<&'static str> {
-    option_env!("SIEVERK_BUILD_COMMIT").filter(|c| {
-        c.len() == 40
-            && c.bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    })
+    BUILD_COMMIT
+}
+
+/// The engine's own statement of what it is: the output of `sieverk version`,
+/// canonical JSON and one line feed. No clock, no path, no host.
+pub fn version_bytes() -> Result<Vec<u8>, DecideError> {
+    let mut bytes = canonical(&json!({
+        "format": VERSION_FORMAT,
+        "name": ENGINE_NAME,
+        "version": env!("CARGO_PKG_VERSION"),
+        "commit": engine_commit(),
+        "decisions_format": DECISIONS_FORMAT,
+        "fingerprints": {
+            "source": SOURCE_FINGERPRINT,
+            "decision": DECISION_FINGERPRINT,
+        },
+    }))?;
+    bytes.push(b'\n');
+    Ok(bytes)
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprints
+// ---------------------------------------------------------------------------
+
+/// What the source fingerprint is the SHA-256 of: the canonical form of the
+/// formula's name and the row exactly as the snapshot carries it — every
+/// member, also one the engine does not read.
+pub fn source_fingerprint_preimage(row: &Value) -> Result<Vec<u8>, DecideError> {
+    canonical(&json!({ "fingerprint": SOURCE_FINGERPRINT, "row": row }))
+}
+
+/// What the decision fingerprint is the SHA-256 of: the canonical form of the
+/// formula's name, the row's key, the booking day and the five booking fields
+/// of every line. Left out on purpose: engine, snapshot, masterdata, rule ids,
+/// ruleset version and status, the text and the findings — the same booking
+/// has the same fingerprint whatever produced it.
+pub fn decision_fingerprint_preimage(
+    source_key: &str,
+    booking_date: &str,
+    lines: &[Line],
+) -> Result<Vec<u8>, DecideError> {
+    let lines: Vec<Value> = lines
+        .iter()
+        .map(|l| {
+            json!({
+                "line_no": l.line_no,
+                "account": l.account,
+                "role": l.role,
+                "debit": l.debit,
+                "credit": l.credit,
+            })
+        })
+        .collect();
+    canonical(&json!({
+        "fingerprint": DECISION_FINGERPRINT,
+        "source_key": source_key,
+        "booking_date": booking_date,
+        "lines": lines,
+    }))
+}
+
+/// The source rows of a snapshot, in the engine's case order (receipts first,
+/// then income entries, each in snapshot order), with the row id each states.
+fn source_rows(snapshot_raw: &[u8]) -> Option<Vec<(i64, Value)>> {
+    let mut snapshot: Value = serde_json::from_slice(snapshot_raw).ok()?;
+    let mut rows = Vec::new();
+    for member in ["receipts", "income_entries"] {
+        let Value::Array(items) = snapshot.get_mut(member)?.take() else {
+            return None;
+        };
+        for item in items {
+            let id = item.as_object()?.get("id")?.as_i64()?;
+            rows.push((id, item));
+        }
+    }
+    Some(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -262,6 +383,13 @@ pub struct RunBlock {
     pub decision_sha256: String,
 }
 
+/// The formulas of the two fingerprints every row carries.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FingerprintFormulas {
+    pub source: &'static str,
+    pub decision: &'static str,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Summary {
     pub rows: usize,
@@ -314,6 +442,9 @@ pub struct Decision {
     pub counter_rule: Option<CounterRuleBlock>,
     pub debit_total: String,
     pub credit_total: String,
+    /// SHA-256 of `decision_fingerprint_preimage`: this row's key, the
+    /// booking day and the lines.
+    pub decision_fingerprint: String,
     pub lines: Vec<Line>,
 }
 
@@ -341,6 +472,9 @@ pub struct Row {
     pub source: &'static str,
     /// `receipt:<id>` / `income:<id>`.
     pub source_key: String,
+    /// SHA-256 of `source_fingerprint_preimage`: the row as the snapshot
+    /// carries it. On every row, also a stop.
+    pub source_fingerprint: String,
     /// `decision` or `stop`; exactly that one of the two members is not `null`.
     pub outcome: &'static str,
     pub findings: Vec<RowFinding>,
@@ -351,6 +485,7 @@ pub struct Row {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Body {
     pub engine: EngineIdentity,
+    pub fingerprints: FingerprintFormulas,
     pub snapshot: SnapshotBlock,
     pub masterdata: MasterdataBlock,
     pub run: RunBlock,
@@ -443,6 +578,9 @@ pub enum DecideError {
     SchemaNotDecisions(i32),
     /// The export context was bound to another snapshot than this run.
     ContextNotBound,
+    /// The snapshot bytes given for the source fingerprints are not the
+    /// snapshot of this run, or their rows are not the run's rows.
+    SnapshotNotTheRuns,
     /// The same scope as the SIE writer: sole traders only.
     UnsupportedEntityType(&'static str),
     /// The loaded masterdata is not the one the run names.
@@ -469,6 +607,7 @@ impl DecideError {
             Self::Engine(_) => "ENGINE_REFUSED",
             Self::SchemaNotDecisions(_)
             | Self::ContextNotBound
+            | Self::SnapshotNotTheRuns
             | Self::MasterdataNotTheRuns { .. }
             | Self::RunMismatch { .. } => "RUN_NOT_VERIFIED",
             Self::UnsupportedEntityType(_) => "UNSUPPORTED_ENTITY_TYPE",
@@ -490,6 +629,10 @@ impl fmt::Display for DecideError {
             Self::ContextNotBound => write!(
                 f,
                 "decide: the export context was not bound to this workspace's verified run"
+            ),
+            Self::SnapshotNotTheRuns => write!(
+                f,
+                "decide: the snapshot given for the source fingerprints is not this run's snapshot"
             ),
             Self::UnsupportedEntityType(t) => write!(
                 f,
@@ -614,6 +757,7 @@ fn rule_of(
 }
 
 fn build_decision(
+    workspace: &Workspace,
     case: &EngineCase,
     persisted: &PersistedCase,
     decision: &AccountingDecision,
@@ -666,6 +810,11 @@ fn build_decision(
     if debit_total != credit_total {
         return Err(refuse(Inconsistency::NotBalanced));
     }
+    let decision_fingerprint = workspace.sha256_hex(&decision_fingerprint_preimage(
+        &case.source_key,
+        &booking_date,
+        &lines,
+    )?)?;
     Ok(Decision {
         status: decision.status.as_str(),
         booking_date,
@@ -680,6 +829,7 @@ fn build_decision(
         }),
         debit_total: Ore(debit_total).to_string(),
         credit_total: Ore(credit_total).to_string(),
+        decision_fingerprint,
         lines,
     })
 }
@@ -688,18 +838,22 @@ fn build_decision(
 ///
 /// A pure function of its inputs: the workspace (one ingested snapshot and one
 /// engine run), the masterdata the run was made with, the export context bound
-/// to that run, and the identity of the masterdata's files. No clock, no path,
-/// no environment; the same inputs give the same document, byte for byte.
+/// to that run, the identity of the masterdata's files, and the bytes of the
+/// snapshot that was ingested (for the source fingerprints). No clock, no
+/// path, no environment; the same inputs give the same document, byte for byte.
 ///
 /// Order of authority: schema 3 → `verify_run()` → the context belongs to this
-/// run → sole trader → the run's provenance equals the loaded masterdata → the
-/// decisions are re-derived and must equal the persisted run → every row
-/// becomes a decision or a stop. Any failure returns an error and no document.
+/// run → the snapshot bytes are this run's snapshot → sole trader → the run's
+/// provenance equals the loaded masterdata → the decisions are re-derived and
+/// must equal the persisted run → every row is the snapshot row with its id →
+/// every row becomes a decision or a stop. Any failure returns an error and no
+/// document.
 pub fn decide_document(
     workspace: &Workspace,
     masterdata: &Masterdata,
     context: &VerifiedExportContext,
     identity: &MasterdataIdentity,
+    snapshot_raw: &[u8],
 ) -> Result<DecisionDocument, DecideError> {
     // 1. Only a verified schema-3 run, and only with its own context.
     let schema = workspace.schema_version()?;
@@ -712,6 +866,12 @@ pub fn decide_document(
     {
         return Err(DecideError::ContextNotBound);
     }
+    // The rows the source fingerprints are taken from are the rows of the
+    // snapshot this run was made from: the same digest, or nothing.
+    if workspace.snapshot_digest(snapshot_raw)? != run.provenance.snapshot_sha256 {
+        return Err(DecideError::SnapshotNotTheRuns);
+    }
+    let sources = source_rows(snapshot_raw).ok_or(DecideError::SnapshotNotTheRuns)?;
     // 2. The SIE writer's scope and provenance gates, unchanged.
     if context.entity_type() != EntityType::SoleTrader {
         return Err(DecideError::UnsupportedEntityType(
@@ -733,7 +893,10 @@ pub fn decide_document(
     let cases = project_cases(workspace)?;
     let assessments = assess_cases(&cases, &entity, masterdata)?;
     let decisions = decide_cases(&cases, &assessments, &entity, masterdata)?;
-    if cases.len() != persisted.len() || decisions.len() != persisted.len() {
+    if cases.len() != persisted.len()
+        || decisions.len() != persisted.len()
+        || sources.len() != persisted.len()
+    {
         return Err(DecideError::RunMismatch {
             case_seq: 0,
             field: RunField::Count,
@@ -746,7 +909,9 @@ pub fn decide_document(
     let mut stops_by_code: BTreeMap<&'static str, usize> =
         StopCode::ALL.iter().map(|c| (c.as_str(), 0)).collect();
     let mut decided = 0usize;
-    for ((case, decision), p) in cases.iter().zip(&decisions).zip(&persisted) {
+    for (((case, decision), p), (source_id, source_row)) in
+        cases.iter().zip(&decisions).zip(&persisted).zip(&sources)
+    {
         let seq = case.case_seq;
         let mismatch = |field| DecideError::RunMismatch {
             case_seq: seq,
@@ -758,6 +923,11 @@ pub fn decide_document(
         if p.source_key != case.source_key || p.source != case.source.key_prefix() {
             return Err(mismatch(RunField::SourceKey));
         }
+        // The snapshot row at this position is this case's row.
+        if *source_id != case.row_id {
+            return Err(mismatch(RunField::SourceKey));
+        }
+        let source_fingerprint = workspace.sha256_hex(&source_fingerprint_preimage(source_row)?)?;
         if p.status != decision.status.as_str() {
             return Err(mismatch(RunField::Status));
         }
@@ -797,8 +967,15 @@ pub fn decide_document(
                     };
                     ("stop", None, Some(stop))
                 } else {
-                    let built =
-                        build_decision(case, p, decision, iso(day), rule.as_str(), masterdata)?;
+                    let built = build_decision(
+                        workspace,
+                        case,
+                        p,
+                        decision,
+                        iso(day),
+                        rule.as_str(),
+                        masterdata,
+                    )?;
                     ("decision", Some(built), None)
                 }
             }
@@ -828,6 +1005,7 @@ pub fn decide_document(
                 CaseSource::Income => "income",
             },
             source_key: case.source_key.clone(),
+            source_fingerprint,
             outcome,
             findings: decision
                 .findings
@@ -848,6 +1026,10 @@ pub fn decide_document(
             name: ENGINE_NAME,
             version: env!("CARGO_PKG_VERSION"),
             commit: engine_commit(),
+        },
+        fingerprints: FingerprintFormulas {
+            source: SOURCE_FINGERPRINT,
+            decision: DECISION_FINGERPRINT,
         },
         snapshot: SnapshotBlock {
             sha256: p.snapshot_sha256.clone(),

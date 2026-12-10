@@ -4,7 +4,9 @@
 //! M2-DECIDE-01 added the `decide` command (`docs/decisions-contract.md`) beside
 //! `export-sie`, whose behaviour and bytes are unchanged. Eight of the sixteen
 //! known gaps below were closed by it and their tests replaced by proofs on the
-//! decision document; the other eight stand untouched.
+//! decision document. M2-DECIDE-02 closed two more — a fingerprint per decision
+//! and the binary's statement of its version and commit; the other six stand
+//! untouched.
 //!
 //! Each test names the requirement it belongs to. Every row, name and amount is
 //! invented: the base is the synthetic Testgården snapshot 1.2 and the tracked
@@ -26,7 +28,8 @@
 //! * K1 — proven: same input, same bytes; an existing workspace or output file
 //!   is refused, leaving no SI file and no manifest; an unknown option is
 //!   refused; `decide` writes one decision document and nothing else. Gap: a
-//!   late refusal leaves the workspace file behind.
+//!   late refusal of `export-sie` leaves the workspace file behind (`decide`
+//!   removes the one it created: `tests/decide.rs`, M2-DECIDE-02).
 //! * K2 — proven: the lines per source key, their order and sides; voucher
 //!   numbers start at 1 in every export (also K10); the decision document
 //!   carries the lines per source key, the same as the SI file's. (The export
@@ -49,13 +52,13 @@
 //! * K8 — proven: the digests on stdout are the digests of the files; the key
 //!   sets of stdout and the manifest (one format guard); the decision document
 //!   carries all nine provenance fields of the run; the bytes of the masterdata
-//!   are inside the decision document's provenance. Gap: the decision digest is
-//!   per run, there is none per decision.
+//!   are inside the decision document's provenance; every decision has a
+//!   fingerprint of its own beside the run's digest.
 //! * K9 — proven: a rule account that may not be proposed stops the run; the
 //!   writer refuses masterdata other than the run names.
 //! * K10 — proven: a row alone gets the same decision as in the full year.
-//! * K11 — proven: the golden values. Gap: the binary cannot report its
-//!   version or commit.
+//! * K11 — proven: the golden values; the binary states its version and the
+//!   commit its build stated.
 //!
 //! Not covered here:
 //!
@@ -161,11 +164,12 @@ const MANIFEST_CASE_KEYS: [&str; 9] = [
     "ver_no",
 ];
 /// Every key `decide` prints on success, in order.
-const DECIDE_STDOUT_KEYS: [&str; 12] = [
+const DECIDE_STDOUT_KEYS: [&str; 13] = [
     "snapshot_sha256",
     "masterdata_sha256",
     "decision_sha256",
     "engine_version",
+    "engine_commit",
     "ruleset_version",
     "ruleset_status",
     "rows",
@@ -795,6 +799,8 @@ fn m1_k01_decide_writes_one_decision_document_and_nothing_else() {
 // is created before the snapshot is read and nothing removes it, so what a
 // refusal guarantees is "no SI file and no manifest" — not "nothing on disk".
 // The refusal used here is the one in K4 (a payment outside the fiscal period).
+// This is `export-sie`, unchanged; `decide` removes the workspace it created
+// (`d02_a_refused_run_removes_its_own_work_files_and_nothing_else`).
 // Invented data.
 #[test]
 fn m1_k01_documents_known_gap_a_late_refusal_leaves_the_workspace_file_behind() {
@@ -1685,27 +1691,45 @@ fn m1_k08_format_guard_the_keys_of_stdout_and_of_the_manifest() {
     assert_eq!(reasons, EXCLUSION_REASONS);
 }
 
-// K8 / K10. Known gap: `decision_sha256` identifies the run, not a decision.
+// K8 / K10. A decision has a fingerprint of its own beside the run's digest.
 // Two snapshots that differ only in a free-text note on one receipt give the
-// same SI bytes but another snapshot digest and therefore another decision
-// digest. There is no digest per decision. Invented data.
+// same SI bytes, another snapshot digest and therefore another run digest
+// (`decision_sha256`, unchanged: it identifies the run) — and the same
+// decision fingerprint on every row, while only the changed row gets another
+// source fingerprint. (Replaces the known gap "there is no digest per
+// decision".) Invented data.
 #[test]
-fn m1_k08_documents_known_gap_decision_sha256_is_per_run_not_per_decision() {
-    let sb = Sandbox::new("k08-per-run");
+fn m1_k08_a_decision_has_its_own_fingerprint_beside_the_runs_digest() {
+    let sb = Sandbox::new("k08-per-decision");
+    let noted = mini(|v| v["receipts"][0]["note"] = "Invented receipt, another note".into());
     let a = export(&sb, "a", &mini(|_| {})).ok();
-    let b = export(
-        &sb,
-        "b",
-        &mini(|v| v["receipts"][0]["note"] = "Invented receipt, another note".into()),
-    )
-    .ok();
+    let b = export(&sb, "b", &noted).ok();
     assert_eq!(a.si(), b.si(), "the same decisions, the same file");
     assert_ne!(a.kv("snapshot_sha256"), b.kv("snapshot_sha256"));
+    assert_ne!(a.kv("decision_sha256"), b.kv("decision_sha256"));
+
+    let a = decide(&sb, "da", &mini(|_| {})).ok().doc();
+    let b = decide(&sb, "db", &noted).ok().doc();
     assert_ne!(
-        a.kv("decision_sha256"),
-        b.kv("decision_sha256"),
-        "the digest no longer changes with an unrelated note: {GAP}"
+        a["body"]["run"]["decision_sha256"],
+        b["body"]["run"]["decision_sha256"]
     );
+    let rows = |doc: &Value| doc["body"]["rows"].as_array().expect("rows").clone();
+    assert_eq!(rows(&a).len(), 3);
+    for (ra, rb) in rows(&a).iter().zip(&rows(&b)) {
+        let key = ra["source_key"].as_str().expect("source_key");
+        let fingerprint = &ra["decision"]["decision_fingerprint"];
+        assert_eq!(fingerprint.as_str().map(str::len), Some(64), "{key}");
+        assert_eq!(
+            fingerprint, &rb["decision"]["decision_fingerprint"],
+            "{key}"
+        );
+        assert_eq!(
+            ra["source_fingerprint"] == rb["source_fingerprint"],
+            key != "receipt:101",
+            "{key}: only the changed row is another source"
+        );
+    }
 }
 
 /// The identity of a masterdata root as SkogsKvitto computes it: the SHA-256 of
@@ -1999,18 +2023,29 @@ fn m1_k11_golden_values_of_the_testgarden_export() {
     assert_eq!(sha.hex(&e.manifest_bytes()), GOLDEN_MANIFEST_SHA256);
 }
 
-// K11 / K8. Known gap: the binary cannot say what it is. There is no version
-// command; the only version it ever states is the package version in
-// `#PROGRAM` and in the manifest, which does not change with every change of
-// behaviour.
+// K11 / K8. The binary says what it is: `version` prints one line of JSON
+// with the package version and the commit the build stated in
+// `SIEVERK_BUILD_COMMIT` — `null` when it stated none, never a guess — and the
+// decision document carries the same two values. (Replaces the known gap "the
+// binary cannot report its version or commit".) `--version` is not a command.
 #[test]
-fn m1_k11_documents_known_gap_the_binary_cannot_report_its_version_or_commit() {
+fn m1_k11_the_binary_states_its_version_and_commit() {
     let sb = Sandbox::new("k11-version");
-    for arg in ["--version", "version"] {
-        let out = run([arg], &sb.dir);
-        assert!(!out.status.success(), "`{arg}` succeeded: {GAP}");
-        assert!(out.stdout.is_empty(), "`{arg}` printed on stdout: {GAP}");
+    let out = run(["version"], &sb.dir);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let stated: Value = serde_json::from_slice(&out.stdout).expect("json");
+    assert_eq!(stated["name"], "SIEverk");
+    assert_eq!(stated["version"], env!("CARGO_PKG_VERSION"));
+    match option_env!("SIEVERK_BUILD_COMMIT") {
+        Some(commit) => assert_eq!(stated["commit"], commit),
+        None => assert!(stated["commit"].is_null(), "a commit nobody stated"),
     }
+    let doc = decide(&sb, "run", &mini(|_| {})).ok().doc();
+    assert_eq!(doc["body"]["engine"]["version"], stated["version"]);
+    assert_eq!(doc["body"]["engine"]["commit"], stated["commit"]);
+
+    let out = run(["--version"], &sb.dir);
+    assert!(!out.status.success() && out.stdout.is_empty());
 }
 
 // ---------------------------------------------------------------------------

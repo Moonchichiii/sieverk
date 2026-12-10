@@ -25,6 +25,12 @@
 //!   digests are the digests of the file.
 //! * K10 — a row alone gets the same row in the document as in the full year.
 //! * E3 — a rounding line, with a TEST-ONLY rounding account.
+//! * M2-DECIDE-02 — every row carries the fingerprint of its snapshot row and
+//!   every decision the fingerprint of its booking, both recomputed here
+//!   independently; the decision fingerprint follows the booking and nothing
+//!   else; the shared contract vectors (`fixtures/decisions/`) hold in the
+//!   engine; `version` states the engine in one canonical line; a refused run
+//!   removes its own work files and nothing else.
 
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
@@ -33,10 +39,14 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
 use serde_json::{json, Value};
+use sieverk::decision::{
+    decision_fingerprint_preimage, is_commit_id, masterdata_identity, source_fingerprint_preimage,
+    Line, MasterdataFile,
+};
 use sieverk::decode_sie_bytes;
 use sieverk::money::Ore;
 use sieverk::vouchers::parse_vouchers;
-use sieverk::workspace::Workspace;
+use sieverk::workspace::{canonical_json_bytes, Workspace};
 
 const BIN: &str = env!("CARGO_BIN_EXE_sieverk");
 const CRATE: &str = env!("CARGO_MANIFEST_DIR");
@@ -979,6 +989,7 @@ fn k05_every_source_row_is_a_decision_or_a_stop_never_an_omission() {
                 "findings",
                 "outcome",
                 "source",
+                "source_fingerprint",
                 "source_key",
                 "stop"
             ]
@@ -1193,8 +1204,8 @@ fn k08_the_body_digest_and_the_file_digest_are_what_they_say() {
     assert_eq!(engine["version"], env!("CARGO_PKG_VERSION"));
     // The commit is stated only when the build was given one; never guessed.
     match option_env!("SIEVERK_BUILD_COMMIT") {
-        Some(commit) if commit.len() == 40 => assert_eq!(engine["commit"], commit),
-        _ => assert!(engine["commit"].is_null(), "{engine}"),
+        Some(commit) => assert_eq!(engine["commit"], commit),
+        None => assert!(engine["commit"].is_null(), "{engine}"),
     }
     assert_eq!(doc["body"]["masterdata"]["file_count"], 6);
 }
@@ -1290,4 +1301,529 @@ fn e3_a_rounding_line_balances_and_without_a_rounding_account_the_row_stops() {
             "{tag}"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// M2-DECIDE-02 — fingerprints, the engine's identity, work data
+// ---------------------------------------------------------------------------
+
+const SOURCE_FINGERPRINT: &str = "sieverk-source-fingerprint/1";
+const DECISION_FINGERPRINT: &str = "sieverk-decision-fingerprint/1";
+const VECTORS: &str = "fixtures/decisions/contract-vectors.json";
+/// The ledger's tests verify a copy of the same file and pin the same digest.
+const VECTORS_SHA256: &str = "ae6e79257fefe6cbfdcf686c7f99dc1a2a9a8f9862cd11cd355846e0949643bf";
+
+fn is_sha256(v: &Value) -> bool {
+    v.as_str().is_some_and(|s| {
+        s.len() == 64
+            && s.bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    })
+}
+
+/// The source fingerprint, written here independently of the engine.
+fn source_fingerprint(sha: &Sha256, snapshot_row: &Value) -> String {
+    sha.hex(&canonical_bytes(
+        &json!({ "fingerprint": SOURCE_FINGERPRINT, "row": snapshot_row }),
+    ))
+}
+
+/// The decision fingerprint of a document row with a decision, written here
+/// independently of the engine, from the fields a ledger stores.
+fn decision_fingerprint(sha: &Sha256, row: &Value) -> String {
+    let five: Vec<Value> = lines(row)
+        .iter()
+        .map(|l| {
+            json!({
+                "line_no": l["line_no"],
+                "account": l["account"],
+                "role": l["role"],
+                "debit": l["debit"],
+                "credit": l["credit"],
+            })
+        })
+        .collect();
+    sha.hex(&canonical_bytes(&json!({
+        "fingerprint": DECISION_FINGERPRINT,
+        "source_key": row["source_key"],
+        "booking_date": row["decision"]["booking_date"],
+        "lines": five,
+    })))
+}
+
+/// (source fingerprint, decision fingerprint) of `source_key` in `doc`.
+fn fingerprints(doc: &Value, source_key: &str) -> (String, String) {
+    let r = row(doc, source_key);
+    (
+        r["source_fingerprint"]
+            .as_str()
+            .expect("source")
+            .to_string(),
+        r["decision"]["decision_fingerprint"]
+            .as_str()
+            .expect("decision")
+            .to_string(),
+    )
+}
+
+// M2-DECIDE-02. Every row — a decision or a stop — carries the fingerprint of
+// the row exactly as the snapshot carries it, and every decision carries the
+// fingerprint of its booking. Both are recomputed here from the snapshot and
+// from the document's own fields; the document names the two formulas.
+#[test]
+fn d02_every_row_carries_its_source_fingerprint_and_every_decision_its_own() {
+    let sb = Sandbox::new("d02-fingerprints");
+    let sha = Sha256::new(&sb);
+    let (mut decided, mut stopped) = (0, 0);
+    for (tag, raw) in exporting_snapshots() {
+        let doc = decide(&sb, tag, &raw).ok().doc();
+        assert_eq!(
+            doc["body"]["fingerprints"],
+            json!({ "source": SOURCE_FINGERPRINT, "decision": DECISION_FINGERPRINT }),
+            "{tag}"
+        );
+        let snapshot: Value = serde_json::from_slice(&raw).expect("json");
+        let source_rows: Vec<&Value> = ["receipts", "income_entries"]
+            .iter()
+            .flat_map(|kind| snapshot[*kind].as_array().expect("rows"))
+            .collect();
+        assert_eq!(rows(&doc).len(), source_rows.len(), "{tag}");
+        for (r, source_row) in rows(&doc).iter().zip(source_rows) {
+            let key = r["source_key"].as_str().expect("source_key");
+            assert!(is_sha256(&r["source_fingerprint"]), "{tag} {key}");
+            assert_eq!(
+                r["source_fingerprint"],
+                source_fingerprint(&sha, source_row).as_str(),
+                "{tag} {key}"
+            );
+            if r["outcome"] == "decision" {
+                assert_eq!(
+                    r["decision"]["decision_fingerprint"],
+                    decision_fingerprint(&sha, r).as_str(),
+                    "{tag} {key}"
+                );
+                decided += 1;
+            } else {
+                assert!(r["decision"].is_null(), "{tag} {key}");
+                assert!(
+                    r["stop"].get("decision_fingerprint").is_none(),
+                    "{tag} {key}"
+                );
+                stopped += 1;
+            }
+        }
+    }
+    assert!(
+        decided > 0 && stopped > 0,
+        "{decided} decisions, {stopped} stops"
+    );
+}
+
+// M2-DECIDE-02. The decision fingerprint is the booking's and nothing else's:
+// another time, other masterdata bytes and other free text on the row leave it
+// as it was; another amount, another day or another row changes it. The source
+// fingerprint follows the row: any change of the row changes it, a change of
+// another row or of the masterdata does not. Draft rules, invented rows.
+#[test]
+fn d02_the_decision_fingerprint_follows_the_booking_and_nothing_else() {
+    let sb = Sandbox::new("d02-stability");
+    let base = decide(&sb, "base", &mini(|_| {})).ok().doc();
+    let (r1_source, r1_decision) = fingerprints(&base, "receipt:101");
+    let r2_was = fingerprints(&base, "receipt:102");
+    let i1_was = fingerprints(&base, "income:201");
+    assert_ne!(r1_source, r2_was.0);
+    assert_ne!(r1_decision, r2_was.1);
+
+    // Other masterdata bytes, the same accounts: every account gets a new name.
+    let root = sb.masterdata_copy("md-renamed");
+    edit_json(&masterdata_file(&root, "chart-"), |v| {
+        for account in v["accounts"].as_array_mut().expect("accounts") {
+            let name = account["name"].as_str().expect("name").to_string();
+            account["name"] = format!("{name} (renamed)").into();
+        }
+    });
+    let renamed = decide_with(&sb, "renamed", &mini(|_| {}), &root).ok().doc();
+    assert_ne!(
+        renamed["provenance"]["masterdata_sha256"], base["provenance"]["masterdata_sha256"],
+        "the masterdata is another"
+    );
+    for (key, was) in [
+        ("receipt:101", &(r1_source.clone(), r1_decision.clone())),
+        ("receipt:102", &r2_was),
+        ("income:201", &i1_was),
+    ] {
+        assert_eq!(
+            &fingerprints(&renamed, key),
+            was,
+            "{key}: other masterdata bytes"
+        );
+    }
+
+    // Other free text on the row: another source, the same booking.
+    let reworded = mini(|v| {
+        v["receipts"][0]["vendor"] = "Another Invented Supplier AB".into();
+        v["receipts"][0]["note"] = "Reworded".into();
+    });
+    let reworded = decide(&sb, "reworded", &reworded).ok().doc();
+    let (source, decision) = fingerprints(&reworded, "receipt:101");
+    assert_ne!(source, r1_source, "the row changed");
+    assert_eq!(decision, r1_decision, "the booking did not");
+    assert_ne!(
+        reworded["provenance"]["snapshot_sha256"],
+        base["provenance"]["snapshot_sha256"]
+    );
+    assert_eq!(
+        fingerprints(&reworded, "receipt:102"),
+        r2_was,
+        "another row"
+    );
+    assert_eq!(fingerprints(&reworded, "income:201"), i1_was, "another row");
+
+    // Another amount, another day, another row id: another booking.
+    let mut amount = r1();
+    amount["net_amount"] = "900.00".into();
+    amount["vat_amount"] = "225.00".into();
+    amount["total_amount"] = "1125.00".into();
+    let mut day = r1();
+    day["date"] = "2026-03-15".into();
+    let moved = receipt(101, "Bränsle", "2026-03-14", "800.00", "200.00", "1000.00");
+    let mut moved_to_103 = moved.clone();
+    moved_to_103["id"] = 103.into();
+    moved_to_103["source_key"] = "receipt:103".into();
+    for (tag, key, changed) in [
+        ("amount", "receipt:101", amount),
+        ("day", "receipt:101", day),
+        ("moved", "receipt:103", moved_to_103),
+    ] {
+        let doc = decide(&sb, tag, &mini(|v| v["receipts"] = json!([changed, r2()])))
+            .ok()
+            .doc();
+        let (source, decision) = fingerprints(&doc, key);
+        assert_ne!(source, r1_source, "{tag}: the row");
+        assert_ne!(decision, r1_decision, "{tag}: the booking");
+        assert_eq!(
+            fingerprints(&doc, "receipt:102"),
+            r2_was,
+            "{tag}: another row"
+        );
+    }
+}
+
+fn static_role(role: &str) -> &'static str {
+    match role {
+        "expense" => "expense",
+        "income" => "income",
+        "input_vat" => "input_vat",
+        "output_vat" => "output_vat",
+        "rounding" => "rounding",
+        "counter" => "counter",
+        other => panic!("unknown role {other}"),
+    }
+}
+
+// M2-DECIDE-02. The shared contract vectors: the canonical form, the two
+// fingerprint formulas and the masterdata identity, as a file the ledger's
+// tests verify too (the same bytes — the digest is pinned on both sides). The
+// engine's functions and this file's independent canonical form both give
+// exactly what the file states.
+#[test]
+fn d02_the_shared_contract_vectors_hold_in_the_engine() {
+    let sb = Sandbox::new("d02-vectors");
+    let sha = Sha256::new(&sb);
+    let bytes = fs::read(repo(VECTORS)).expect("vectors");
+    assert_eq!(sha.hex(&bytes), VECTORS_SHA256, "the vectors file changed");
+    let vectors: Value = serde_json::from_slice(&bytes).expect("json");
+    assert_eq!(vectors["format"], "sieverk-contract-vectors/1");
+    let text = |v: &Value| v.as_str().expect("text").as_bytes().to_vec();
+    let each = |member: &str| vectors[member].as_array().expect("vectors").clone();
+
+    for v in each("canonical") {
+        let name = &v["name"];
+        let engine = canonical_json_bytes(&v["value"]).expect("canonical");
+        assert_eq!(engine, text(&v["canonical"]), "{name}");
+        assert_eq!(canonical_bytes(&v["value"]), engine, "{name}");
+        assert_eq!(
+            sha.hex(&engine),
+            v["sha256"].as_str().expect("sha"),
+            "{name}"
+        );
+    }
+    assert_eq!(each("canonical").len(), 9);
+
+    for v in each("source_fingerprints") {
+        let name = &v["name"];
+        assert_eq!(v["formula"], SOURCE_FINGERPRINT, "{name}");
+        let preimage = source_fingerprint_preimage(&v["row"]).expect("preimage");
+        assert_eq!(preimage, text(&v["preimage"]), "{name}");
+        assert_eq!(
+            sha.hex(&preimage),
+            v["sha256"].as_str().expect("sha"),
+            "{name}"
+        );
+        assert_eq!(
+            source_fingerprint(&sha, &v["row"]),
+            v["sha256"].as_str().expect("sha")
+        );
+    }
+    assert_eq!(each("source_fingerprints").len(), 5);
+
+    for v in each("decision_fingerprints") {
+        let name = &v["name"];
+        assert_eq!(v["formula"], DECISION_FINGERPRINT, "{name}");
+        let lines: Vec<Line> = v["lines"]
+            .as_array()
+            .expect("lines")
+            .iter()
+            .map(|l| Line {
+                line_no: i32::try_from(l["line_no"].as_i64().expect("line_no")).expect("i32"),
+                account: l["account"].as_str().expect("account").to_string(),
+                role: static_role(l["role"].as_str().expect("role")),
+                debit: l["debit"].as_str().expect("debit").to_string(),
+                credit: l["credit"].as_str().expect("credit").to_string(),
+                // Not part of the fingerprint: any value gives the same one.
+                amount_source: "net_amount",
+                rule_kind: "accounting_case",
+                rule_id: Some(format!("any-{name}")),
+                ruleset_version: "any".to_string(),
+                ruleset_status: "draft".to_string(),
+            })
+            .collect();
+        let preimage = decision_fingerprint_preimage(
+            v["source_key"].as_str().expect("source_key"),
+            v["booking_date"].as_str().expect("booking_date"),
+            &lines,
+        )
+        .expect("preimage");
+        assert_eq!(preimage, text(&v["preimage"]), "{name}");
+        assert_eq!(
+            sha.hex(&preimage),
+            v["sha256"].as_str().expect("sha"),
+            "{name}"
+        );
+    }
+    assert_eq!(each("decision_fingerprints").len(), 6);
+    let distinct: std::collections::BTreeSet<String> = each("decision_fingerprints")
+        .iter()
+        .map(|v| v["sha256"].as_str().expect("sha").to_string())
+        .collect();
+    assert_eq!(
+        distinct.len(),
+        6,
+        "every decision vector is another booking"
+    );
+
+    for v in each("masterdata_identity") {
+        let name = &v["name"];
+        let files: Vec<MasterdataFile> = v["files"]
+            .as_array()
+            .expect("files")
+            .iter()
+            .map(|f| MasterdataFile {
+                name: f["name"].as_str().expect("name").to_string(),
+                bytes: text(&f["text"]),
+            })
+            .collect();
+        let identity = masterdata_identity(&sha.0, &files).expect("identity");
+        assert_eq!(
+            identity.sha256,
+            v["sha256"].as_str().expect("sha"),
+            "{name}"
+        );
+        assert_eq!(
+            identity.file_count as u64,
+            v["file_count"].as_u64().expect("n"),
+            "{name}"
+        );
+        assert_eq!(sha.hex(&text(&v["listing"])), identity.sha256, "{name}");
+    }
+    assert_eq!(each("masterdata_identity").len(), 3);
+}
+
+// M2-DECIDE-02. `version` states the engine in one line of canonical JSON —
+// name, version, the commit the build stated (or `null`: the engine never
+// guesses one), the document format and the two fingerprint formulas — and it
+// is the identity the decision document and stdout carry. Anything after
+// `version` is refused.
+#[test]
+fn d02_version_states_the_engine_in_one_canonical_line() {
+    let sb = Sandbox::new("d02-version");
+    let out = run(["version"], &sb.dir);
+    assert!(out.status.success() && out.stderr.is_empty());
+    let stated: Value = serde_json::from_slice(&out.stdout).expect("json");
+    let mut expected = canonical_bytes(&stated);
+    expected.push(b'\n');
+    assert_eq!(out.stdout, expected, "one canonical line");
+    let commit = match option_env!("SIEVERK_BUILD_COMMIT") {
+        Some(commit) => {
+            assert!(is_commit_id(commit));
+            Value::from(commit)
+        }
+        None => Value::Null,
+    };
+    assert_eq!(
+        stated,
+        json!({
+            "format": "sieverk-version/1",
+            "name": "SIEverk",
+            "version": env!("CARGO_PKG_VERSION"),
+            "commit": commit,
+            "decisions_format": "sieverk-decisions/1",
+            "fingerprints": { "source": SOURCE_FINGERPRINT, "decision": DECISION_FINGERPRINT },
+        })
+    );
+    assert_eq!(
+        fs::read_dir(&sb.dir).expect("dir").count(),
+        0,
+        "nothing written"
+    );
+
+    let d = decide(&sb, "run", &mini(|_| {})).ok();
+    let doc = d.doc();
+    assert_eq!(doc["format"], stated["decisions_format"]);
+    assert_eq!(doc["body"]["engine"]["commit"], stated["commit"]);
+    assert_eq!(doc["body"]["engine"]["version"], stated["version"]);
+    assert_eq!(doc["body"]["fingerprints"], stated["fingerprints"]);
+    assert_eq!(
+        d.kv("engine_commit"),
+        stated["commit"].as_str().unwrap_or("unstated")
+    );
+
+    for extra in [vec!["version", "--json"], vec!["version", "x", "y"]] {
+        let out = run(extra, &sb.dir);
+        assert!(!out.status.success() && out.stdout.is_empty());
+        assert_eq!(
+            String::from_utf8_lossy(&out.stderr).trim_end(),
+            "usage: sieverk version"
+        );
+    }
+
+    // The shape of a commit id: exactly 40 lowercase hex digits.
+    assert!(is_commit_id("0123456789abcdef0123456789abcdef01234567"));
+    for bad in [
+        "",
+        "0123456789abcdef0123456789abcdef0123456",
+        "0123456789abcdef0123456789abcdef012345678",
+        "0123456789ABCDEF0123456789abcdef01234567",
+        "0123456789abcdef0123456789abcdef0123456g",
+        "0123456789abcdef0123456789abcdef0123456 ",
+    ] {
+        assert!(!is_commit_id(bad), "{bad:?}");
+    }
+}
+
+/// Every file under `dir` with its bytes.
+fn tree(dir: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut out = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(d) = pending.pop() {
+        for entry in fs::read_dir(&d).expect("dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                let name = path.strip_prefix(dir).expect("inside").to_string_lossy();
+                out.insert(name.replace('\\', "/"), fs::read(&path).expect("read"));
+            }
+        }
+    }
+    out
+}
+
+// M2-DECIDE-02. A refused run leaves no work data behind and destroys nothing:
+// after each refusal the directory holds exactly the files it held before, with
+// the same bytes — the snapshot, a copy of the masterdata, an existing decision
+// document, an existing workspace and a side file somebody else put there. The
+// workspace a refused run created itself is gone, with its side file. After a
+// success the workspace is left, as after `export-sie`.
+#[test]
+fn d02_a_refused_run_removes_its_own_work_files_and_nothing_else() {
+    let sb = Sandbox::new("d02-work-files");
+    let root = sb.masterdata_copy("md");
+    let placeholder = b"placeholder - somebody else's file\n";
+    let side_file = |d: &Decide| {
+        let mut name = d.workspace.clone().into_os_string();
+        name.push(".wal");
+        PathBuf::from(name)
+    };
+    let refusal = |tag: &str, snapshot: &[u8], prepare: &dyn Fn(&mut Decide), code: &str| {
+        let snap = sb.path(&format!("dc-{tag}.input.json"));
+        fs::write(&snap, snapshot).expect("snapshot");
+        let mut d = planned(&sb, tag);
+        prepare(&mut d);
+        let before = tree(&sb.dir);
+        let out = run(decide_args(&snap, &root, &d), &sb.dir);
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!out.status.success() && out.stdout.is_empty(), "{tag}");
+        assert!(
+            stderr.starts_with(&format!("decide refused [{code}]: ")),
+            "{tag}: {stderr}"
+        );
+        assert_eq!(tree(&sb.dir), before, "{tag}: the directory is as it was");
+        stderr
+    };
+
+    // Refused after the workspace was created: a broken row, a snapshot
+    // without an accounting identity, a decision document that exists.
+    let mut broken_sum = r2();
+    broken_sum["total_amount"] = "15000.01".into();
+    let broken = mini(|v| v["receipts"] = json!([r1(), broken_sum]));
+    refusal("row", &broken, &|_| {}, "SNAPSHOT_REJECTED");
+    let old = fs::read(repo("fixtures/snapshots/testgarden-2026-1.1.json")).expect("fixture");
+    refusal("context", &old, &|_| {}, "EXPORT_CONTEXT_REFUSED");
+    let existing_document = |d: &mut Decide| fs::write(&d.decisions, placeholder).expect("file");
+    refusal(
+        "document",
+        &mini(|_| {}),
+        &existing_document,
+        "OUTPUT_REFUSED",
+    );
+
+    // Refused before anything was created: a workspace that exists, a side
+    // file that exists, and paths that would collide.
+    let existing_workspace = |d: &mut Decide| fs::write(&d.workspace, placeholder).expect("file");
+    refusal(
+        "workspace",
+        &mini(|_| {}),
+        &existing_workspace,
+        "WORKSPACE_REFUSED",
+    );
+    let existing_side_file = |d: &mut Decide| fs::write(side_file(d), placeholder).expect("file");
+    let stderr = refusal(
+        "side",
+        &mini(|_| {}),
+        &existing_side_file,
+        "WORKSPACE_REFUSED",
+    );
+    assert!(
+        stderr.contains("a side file of the workspace already exists"),
+        "{stderr}"
+    );
+    let same_path = |d: &mut Decide| d.decisions = d.workspace.clone();
+    let stderr = refusal("same", &mini(|_| {}), &same_path, "WORKSPACE_REFUSED");
+    assert!(stderr.contains("need different paths"), "{stderr}");
+    let document_as_side_file = |d: &mut Decide| d.decisions = side_file(d);
+    refusal(
+        "as-side",
+        &mini(|_| {}),
+        &document_as_side_file,
+        "WORKSPACE_REFUSED",
+    );
+
+    // A success: the document and the workspace, and the inputs as they were.
+    let masterdata_before = tree(&root);
+    let d = decide_with(&sb, "ok", &mini(|_| {}), &root).ok();
+    assert!(
+        d.workspace.exists(),
+        "the workspace is left after a success"
+    );
+    assert_eq!(
+        tree(&root),
+        masterdata_before,
+        "the masterdata is as it was"
+    );
+    assert_eq!(
+        fs::read(sb.path("dc-ok.input.json")).expect("snapshot"),
+        mini(|_| {}),
+        "the snapshot is as it was"
+    );
 }

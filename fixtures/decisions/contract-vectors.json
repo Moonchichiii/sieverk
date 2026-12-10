@@ -1,0 +1,476 @@
+{
+ "canonical": [
+  {
+   "canonical": "{}",
+   "name": "empty object",
+   "sha256": "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a",
+   "value": {}
+  },
+  {
+   "canonical": "[]",
+   "name": "empty array",
+   "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+   "value": []
+  },
+  {
+   "canonical": "{\"big\":9007199254740993,\"f\":false,\"max\":9223372036854775807,\"min\":-9223372036854775808,\"n\":null,\"neg\":-17,\"s\":\"\",\"t\":true,\"zero\":0}",
+   "name": "scalars",
+   "sha256": "38421b28921529d81c0f31b430020a6508dfb6db9e8d571082668867a8a6371c",
+   "value": {
+    "big": 9007199254740993,
+    "f": false,
+    "max": 9223372036854775807,
+    "min": -9223372036854775808,
+    "n": null,
+    "neg": -17,
+    "s": "",
+    "t": true,
+    "zero": 0
+   }
+  },
+  {
+   "canonical": "{\"\":8,\"10\":6,\"9\":7,\"A\":4,\"B\":2,\"_\":5,\"a\":3,\"b\":1}",
+   "name": "keys sort by code point, not by letter",
+   "sha256": "b318044572258c0ee6df1faac2a35cb757e955f5340673a263771a6a0be567c4",
+   "value": {
+    "": 8,
+    "10": 6,
+    "9": 7,
+    "A": 4,
+    "B": 2,
+    "_": 5,
+    "a": 3,
+    "b": 1
+   }
+  },
+  {
+   "canonical": "{\"z\":1,\"Å\":5,\"ä\":3,\"å\":2,\"é\":6,\"ö\":4,\" \":7,\"￿\":9,\"🌲\":8}",
+   "name": "non-ASCII keys sort by code point",
+   "sha256": "0f18f4f6a5f23cc46b779589203280e48c6dbed9ef938ff1eaed76a491e4cc95",
+   "value": {
+    "z": 1,
+    "Å": 5,
+    "ä": 3,
+    "å": 2,
+    "é": 6,
+    "ö": 4,
+    " ": 7,
+    "￿": 9,
+    "🌲": 8
+   }
+  },
+  {
+   "canonical": "{\"text\":\"Skogsvård – röjning åäö ÅÄÖ é 🌲\"}",
+   "name": "non-ASCII text is not escaped",
+   "sha256": "a9da0d6a3f443f71fc3064318096bb03d397442e822a736db0e76e71e623759e",
+   "value": {
+    "text": "Skogsvård – röjning åäö ÅÄÖ é 🌲"
+   }
+  },
+  {
+   "canonical": "{\"text\":\"a\\\"b\\\\c\\nd\\re\\tf\\bg\\fh\\u0001i\\u001fjk l m/\"}",
+   "name": "quote, backslash and control characters",
+   "sha256": "c6094ef56bd8dbf654630e9ba587e17515607d26d80c395b12b713ce986d5179",
+   "value": {
+    "text": "a\"b\\c\nd\re\tf\bg\fh\u0001i\u001fjk l m/"
+   }
+  },
+  {
+   "canonical": "{\"rows\":[{\"a\":{\"x\":[{},[]],\"y\":null},\"b\":[3,2,1]},\"x\",0,false]}",
+   "name": "nested, array order kept",
+   "sha256": "777937b430204628e37d76714ed0411bc31a4cdbd035b316de9c9082df28a2d0",
+   "value": {
+    "rows": [
+     {
+      "a": {
+       "x": [
+        {},
+        []
+       ],
+       "y": null
+      },
+      "b": [
+       3,
+       2,
+       1
+      ]
+     },
+     "x",
+     0,
+     false
+    ]
+   }
+  },
+  {
+   "canonical": "{\"credit\":\"0.00\",\"debit\":\"800.00\",\"total\":\"1000.00\"}",
+   "name": "amounts are strings",
+   "sha256": "62cf5a94681c927866c57d34e95d2c42e90c38f9d08d588f074209655567e4dd",
+   "value": {
+    "credit": "0.00",
+    "debit": "800.00",
+    "total": "1000.00"
+   }
+  }
+ ],
+ "canonical_form": "object keys sorted by code point, separators ',' and ':', no whitespace, UTF-8 without ASCII escaping",
+ "decision_fingerprints": [
+  {
+   "booking_date": "2026-03-14",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "5611",
+     "credit": "0.00",
+     "debit": "800.00",
+     "line_no": 0,
+     "role": "expense"
+    },
+    {
+     "account": "2641",
+     "credit": "0.00",
+     "debit": "200.00",
+     "line_no": 1,
+     "role": "input_vat"
+    },
+    {
+     "account": "1930",
+     "credit": "1000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "counter"
+    }
+   ],
+   "name": "receipt",
+   "preimage": "{\"booking_date\":\"2026-03-14\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"5611\",\"credit\":\"0.00\",\"debit\":\"800.00\",\"line_no\":0,\"role\":\"expense\"},{\"account\":\"2641\",\"credit\":\"0.00\",\"debit\":\"200.00\",\"line_no\":1,\"role\":\"input_vat\"},{\"account\":\"1930\",\"credit\":\"1000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"counter\"}],\"source_key\":\"receipt:101\"}",
+   "sha256": "5603262593379c663111f620aebf9c007bacacc5ba6b804815ef04b8bc8d011b",
+   "source_key": "receipt:101"
+  },
+  {
+   "booking_date": "2026-05-05",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "1930",
+     "credit": "0.00",
+     "debit": "50000.00",
+     "line_no": 0,
+     "role": "counter"
+    },
+    {
+     "account": "3011",
+     "credit": "40000.00",
+     "debit": "0.00",
+     "line_no": 1,
+     "role": "income"
+    },
+    {
+     "account": "2611",
+     "credit": "10000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "output_vat"
+    }
+   ],
+   "name": "income",
+   "preimage": "{\"booking_date\":\"2026-05-05\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"1930\",\"credit\":\"0.00\",\"debit\":\"50000.00\",\"line_no\":0,\"role\":\"counter\"},{\"account\":\"3011\",\"credit\":\"40000.00\",\"debit\":\"0.00\",\"line_no\":1,\"role\":\"income\"},{\"account\":\"2611\",\"credit\":\"10000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"output_vat\"}],\"source_key\":\"income:201\"}",
+   "sha256": "decc1524c030c28e2cc5a93b4171c0058c1cb630e91a48e2c9b9b8250930264d",
+   "source_key": "income:201"
+  },
+  {
+   "booking_date": "2026-03-15",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "5611",
+     "credit": "0.00",
+     "debit": "800.00",
+     "line_no": 0,
+     "role": "expense"
+    },
+    {
+     "account": "2641",
+     "credit": "0.00",
+     "debit": "200.00",
+     "line_no": 1,
+     "role": "input_vat"
+    },
+    {
+     "account": "1930",
+     "credit": "1000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "counter"
+    }
+   ],
+   "name": "the same lines on another day are another fingerprint",
+   "preimage": "{\"booking_date\":\"2026-03-15\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"5611\",\"credit\":\"0.00\",\"debit\":\"800.00\",\"line_no\":0,\"role\":\"expense\"},{\"account\":\"2641\",\"credit\":\"0.00\",\"debit\":\"200.00\",\"line_no\":1,\"role\":\"input_vat\"},{\"account\":\"1930\",\"credit\":\"1000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"counter\"}],\"source_key\":\"receipt:101\"}",
+   "sha256": "1700909f5c0918d4a302ccafcac78ccfb56d376a428cd32c07e4df43dec2e456",
+   "source_key": "receipt:101"
+  },
+  {
+   "booking_date": "2026-03-14",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "5611",
+     "credit": "0.00",
+     "debit": "800.00",
+     "line_no": 0,
+     "role": "expense"
+    },
+    {
+     "account": "2641",
+     "credit": "0.00",
+     "debit": "200.00",
+     "line_no": 1,
+     "role": "input_vat"
+    },
+    {
+     "account": "1930",
+     "credit": "1000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "counter"
+    }
+   ],
+   "name": "the same lines for another row are another fingerprint",
+   "preimage": "{\"booking_date\":\"2026-03-14\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"5611\",\"credit\":\"0.00\",\"debit\":\"800.00\",\"line_no\":0,\"role\":\"expense\"},{\"account\":\"2641\",\"credit\":\"0.00\",\"debit\":\"200.00\",\"line_no\":1,\"role\":\"input_vat\"},{\"account\":\"1930\",\"credit\":\"1000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"counter\"}],\"source_key\":\"receipt:102\"}",
+   "sha256": "5700d4af7d03c3f4af1165ddf58f730839552a00e3c1724ca4b91b210486e89f",
+   "source_key": "receipt:102"
+  },
+  {
+   "booking_date": "2026-03-14",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "5612",
+     "credit": "0.00",
+     "debit": "800.00",
+     "line_no": 0,
+     "role": "expense"
+    },
+    {
+     "account": "2641",
+     "credit": "0.00",
+     "debit": "200.00",
+     "line_no": 1,
+     "role": "input_vat"
+    },
+    {
+     "account": "1930",
+     "credit": "1000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "counter"
+    }
+   ],
+   "name": "another account is another fingerprint",
+   "preimage": "{\"booking_date\":\"2026-03-14\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"5612\",\"credit\":\"0.00\",\"debit\":\"800.00\",\"line_no\":0,\"role\":\"expense\"},{\"account\":\"2641\",\"credit\":\"0.00\",\"debit\":\"200.00\",\"line_no\":1,\"role\":\"input_vat\"},{\"account\":\"1930\",\"credit\":\"1000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"counter\"}],\"source_key\":\"receipt:101\"}",
+   "sha256": "888fb169dddac391972e66afad1abd04a78bbd0e6bcbfcb2a66cc337bbbfc12f",
+   "source_key": "receipt:101"
+  },
+  {
+   "booking_date": "2026-07-01",
+   "formula": "sieverk-decision-fingerprint/1",
+   "lines": [
+    {
+     "account": "5611",
+     "credit": "0.00",
+     "debit": "799.60",
+     "line_no": 0,
+     "role": "expense"
+    },
+    {
+     "account": "2641",
+     "credit": "0.00",
+     "debit": "199.90",
+     "line_no": 1,
+     "role": "input_vat"
+    },
+    {
+     "account": "1930",
+     "credit": "1000.00",
+     "debit": "0.00",
+     "line_no": 2,
+     "role": "counter"
+    },
+    {
+     "account": "3740",
+     "credit": "0.00",
+     "debit": "0.50",
+     "line_no": 3,
+     "role": "rounding"
+    }
+   ],
+   "name": "four lines with rounding",
+   "preimage": "{\"booking_date\":\"2026-07-01\",\"fingerprint\":\"sieverk-decision-fingerprint/1\",\"lines\":[{\"account\":\"5611\",\"credit\":\"0.00\",\"debit\":\"799.60\",\"line_no\":0,\"role\":\"expense\"},{\"account\":\"2641\",\"credit\":\"0.00\",\"debit\":\"199.90\",\"line_no\":1,\"role\":\"input_vat\"},{\"account\":\"1930\",\"credit\":\"1000.00\",\"debit\":\"0.00\",\"line_no\":2,\"role\":\"counter\"},{\"account\":\"3740\",\"credit\":\"0.00\",\"debit\":\"0.50\",\"line_no\":3,\"role\":\"rounding\"}],\"source_key\":\"receipt:103\"}",
+   "sha256": "de60c3f07c755a0d717fe20dcd6b4df46b0f20e7f6976c21e2a7aef90b6527d5",
+   "source_key": "receipt:103"
+  }
+ ],
+ "format": "sieverk-contract-vectors/1",
+ "masterdata_identity": [
+  {
+   "file_count": 2,
+   "files": [
+    {
+     "name": "rules-synthetic.json",
+     "text": "{\"b\":1}\n"
+    },
+    {
+     "name": "chart-synthetic.json",
+     "text": "{\"a\":\"å\"}\n"
+    }
+   ],
+   "listing": "eaf0b6d81bed2ca58db6e2f48c782e6e1b7ec042a1a7c952a1970dbfebb0c930  chart-synthetic.json\nb9d7ad32a6eef91e51dd3e37f399cc701170a4403efb94ed2d1d3ba649ad42f5  rules-synthetic.json\n",
+   "name": "two files, listed by name whatever order they are given in",
+   "sha256": "07cc3ad875fb729a13833e157a640312e249eb766668679818c9c4c2eb578b62"
+  },
+  {
+   "file_count": 1,
+   "files": [
+    {
+     "name": "empty.json",
+     "text": ""
+    }
+   ],
+   "listing": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  empty.json\n",
+   "name": "one empty file",
+   "sha256": "0a31d41334d061600e6d13db954e40cef7ef11e41f30be6c665e7ea457d693c2"
+  },
+  {
+   "file_count": 0,
+   "files": [],
+   "listing": "",
+   "name": "no files",
+   "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  }
+ ],
+ "note": "Synthetic. Shared by the engine's tests and the ledger's tests; the accounts are invented and are no rule.",
+ "source_fingerprints": [
+  {
+   "formula": "sieverk-source-fingerprint/1",
+   "name": "receipt",
+   "preimage": "{\"fingerprint\":\"sieverk-source-fingerprint/1\",\"row\":{\"area\":\"ovrigt\",\"category\":\"Bränsle\",\"category_context\":{\"investment_risk\":false,\"requires_business_share\":true,\"sensitive\":false,\"vat_check\":false},\"confirmed_at\":\"2026-09-30T12:00:00+02:00\",\"date\":\"2026-03-14\",\"entry_type\":\"expense\",\"has_image\":false,\"id\":101,\"net_amount\":\"800.00\",\"note\":\"Invented receipt\",\"ordinal_number\":1,\"payment_method\":\"company_account\",\"property_id\":1,\"rounding_amount\":\"0.00\",\"source_key\":\"receipt:101\",\"total_amount\":\"1000.00\",\"vat_amount\":\"200.00\",\"vendor\":\"Invented Supplier AB\"}}",
+   "row": {
+    "area": "ovrigt",
+    "category": "Bränsle",
+    "category_context": {
+     "investment_risk": false,
+     "requires_business_share": true,
+     "sensitive": false,
+     "vat_check": false
+    },
+    "confirmed_at": "2026-09-30T12:00:00+02:00",
+    "date": "2026-03-14",
+    "entry_type": "expense",
+    "has_image": false,
+    "id": 101,
+    "net_amount": "800.00",
+    "note": "Invented receipt",
+    "ordinal_number": 1,
+    "payment_method": "company_account",
+    "property_id": 1,
+    "rounding_amount": "0.00",
+    "source_key": "receipt:101",
+    "total_amount": "1000.00",
+    "vat_amount": "200.00",
+    "vendor": "Invented Supplier AB"
+   },
+   "sha256": "6733729f96101b585311e3e95d058917f975e2d8dff24ef8023d4408e077f972"
+  },
+  {
+   "formula": "sieverk-source-fingerprint/1",
+   "name": "income",
+   "preimage": "{\"fingerprint\":\"sieverk-source-fingerprint/1\",\"row\":{\"amount_ex_vat\":\"40000.00\",\"amount_inc_vat\":\"50000.00\",\"buyer_name\":\"Invented Buyer AB\",\"date\":\"2026-04-20\",\"description\":\"Invented delivery\",\"document_count\":0,\"id\":201,\"income_type\":\"leveransvirke\",\"invoice_number\":\"INV-201\",\"payment_date\":\"2026-05-05\",\"property_id\":1,\"source_key\":\"income:201\",\"vat_amount\":\"10000.00\"}}",
+   "row": {
+    "amount_ex_vat": "40000.00",
+    "amount_inc_vat": "50000.00",
+    "buyer_name": "Invented Buyer AB",
+    "date": "2026-04-20",
+    "description": "Invented delivery",
+    "document_count": 0,
+    "id": 201,
+    "income_type": "leveransvirke",
+    "invoice_number": "INV-201",
+    "payment_date": "2026-05-05",
+    "property_id": 1,
+    "source_key": "income:201",
+    "vat_amount": "10000.00"
+   },
+   "sha256": "1a3694762b7a3d2efb44fbfac17b84a7353adfc2228d874003700d552d4e98c4"
+  },
+  {
+   "formula": "sieverk-source-fingerprint/1",
+   "name": "the same receipt with another vendor text is another fingerprint",
+   "preimage": "{\"fingerprint\":\"sieverk-source-fingerprint/1\",\"row\":{\"area\":\"ovrigt\",\"category\":\"Bränsle\",\"category_context\":{\"investment_risk\":false,\"requires_business_share\":true,\"sensitive\":false,\"vat_check\":false},\"confirmed_at\":\"2026-09-30T12:00:00+02:00\",\"date\":\"2026-03-14\",\"entry_type\":\"expense\",\"has_image\":false,\"id\":101,\"net_amount\":\"800.00\",\"note\":\"Invented receipt\",\"ordinal_number\":1,\"payment_method\":\"company_account\",\"property_id\":1,\"rounding_amount\":\"0.00\",\"source_key\":\"receipt:101\",\"total_amount\":\"1000.00\",\"vat_amount\":\"200.00\",\"vendor\":\"Invented Supplier Aktiebolag\"}}",
+   "row": {
+    "area": "ovrigt",
+    "category": "Bränsle",
+    "category_context": {
+     "investment_risk": false,
+     "requires_business_share": true,
+     "sensitive": false,
+     "vat_check": false
+    },
+    "confirmed_at": "2026-09-30T12:00:00+02:00",
+    "date": "2026-03-14",
+    "entry_type": "expense",
+    "has_image": false,
+    "id": 101,
+    "net_amount": "800.00",
+    "note": "Invented receipt",
+    "ordinal_number": 1,
+    "payment_method": "company_account",
+    "property_id": 1,
+    "rounding_amount": "0.00",
+    "source_key": "receipt:101",
+    "total_amount": "1000.00",
+    "vat_amount": "200.00",
+    "vendor": "Invented Supplier Aktiebolag"
+   },
+   "sha256": "07b14313e91261b9ec9818fe2bc0da5709d76389656aabaaab5b19bc2d2959b9"
+  },
+  {
+   "formula": "sieverk-source-fingerprint/1",
+   "name": "a member the engine does not read is part of the row",
+   "preimage": "{\"fingerprint\":\"sieverk-source-fingerprint/1\",\"row\":{\"area\":\"ovrigt\",\"category\":\"Bränsle\",\"category_context\":{\"investment_risk\":false,\"requires_business_share\":true,\"sensitive\":false,\"vat_check\":false},\"confirmed_at\":\"2026-09-30T12:00:00+02:00\",\"date\":\"2026-03-14\",\"entry_type\":\"expense\",\"has_image\":false,\"id\":101,\"net_amount\":\"800.00\",\"note\":\"Invented receipt\",\"ordinal_number\":1,\"payment_method\":\"company_account\",\"property_id\":1,\"rounding_amount\":\"0.00\",\"source_key\":\"receipt:101\",\"total_amount\":\"1000.00\",\"unknown_member\":null,\"vat_amount\":\"200.00\",\"vendor\":\"Invented Supplier AB\"}}",
+   "row": {
+    "area": "ovrigt",
+    "category": "Bränsle",
+    "category_context": {
+     "investment_risk": false,
+     "requires_business_share": true,
+     "sensitive": false,
+     "vat_check": false
+    },
+    "confirmed_at": "2026-09-30T12:00:00+02:00",
+    "date": "2026-03-14",
+    "entry_type": "expense",
+    "has_image": false,
+    "id": 101,
+    "net_amount": "800.00",
+    "note": "Invented receipt",
+    "ordinal_number": 1,
+    "payment_method": "company_account",
+    "property_id": 1,
+    "rounding_amount": "0.00",
+    "source_key": "receipt:101",
+    "total_amount": "1000.00",
+    "unknown_member": null,
+    "vat_amount": "200.00",
+    "vendor": "Invented Supplier AB"
+   },
+   "sha256": "a0344bfad09759c3b527843ca179498a6208821812f0d1b0610341ce174e67b6"
+  },
+  {
+   "formula": "sieverk-source-fingerprint/1",
+   "name": "the smallest row",
+   "preimage": "{\"fingerprint\":\"sieverk-source-fingerprint/1\",\"row\":{\"id\":1}}",
+   "row": {
+    "id": 1
+   },
+   "sha256": "5632ed552ed8e002ab3b95c5d496f2e1459969a71b142e648903f6f63432913b"
+  }
+ ]
+}
