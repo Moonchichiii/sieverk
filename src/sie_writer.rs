@@ -36,7 +36,7 @@ use codepage_437::{FromCp437, ToCp437, CP437_CONTROL};
 
 use crate::export_context::VerifiedExportContext;
 use crate::ruleset::Masterdata;
-use crate::snapshot::EntityType;
+use crate::snapshot::{EntityType, FiscalPeriod};
 use crate::workspace::{
     PersistedCase, PersistedLine, RunMeta, Workspace, WorkspaceError, WORKSPACE_SCHEMA_DECISIONS,
 };
@@ -274,10 +274,44 @@ fn sie_amount(signed_ore: i64) -> String {
 /// cash method such an income is a year-end receivable, which is not
 /// implemented and is never guessed.
 pub fn booking_date(case: &PersistedCase, bookkeeping_method: Option<&str>) -> NaiveDate {
-    match (bookkeeping_method, case.source.as_str(), case.payment_date) {
-        (Some("cash"), "income", Some(paid)) => paid,
-        _ => case.date,
+    booking_day(case, bookkeeping_method).0
+}
+
+/// Which branch of SIE-DATE-01 gave a booking day.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BookingDateRule {
+    /// Cash method, an income with a payment date: the day it was paid.
+    PaymentDate,
+    /// Every other case: the row's own date.
+    RowDate,
+}
+
+impl BookingDateRule {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::PaymentDate => "SIE-DATE-01.payment_date",
+            Self::RowDate => "SIE-DATE-01.row_date",
+        }
     }
+}
+
+/// The booking day and the branch that gave it — the one place the rule
+/// lives. `booking_date` is this function's day; the decision document
+/// (`decision`) states both.
+pub fn booking_day(
+    case: &PersistedCase,
+    bookkeeping_method: Option<&str>,
+) -> (NaiveDate, BookingDateRule) {
+    match (bookkeeping_method, case.source.as_str(), case.payment_date) {
+        (Some("cash"), "income", Some(paid)) => (paid, BookingDateRule::PaymentDate),
+        _ => (case.date, BookingDateRule::RowDate),
+    }
+}
+
+/// Whether a booking day lies outside the fiscal period — the one test the
+/// writer (whole export) and the decision document (per row) both use.
+pub fn outside_fiscal_period(day: NaiveDate, period: FiscalPeriod) -> bool {
+    day < period.start || day > period.end
 }
 
 fn sie_date(d: NaiveDate) -> String {
@@ -298,7 +332,10 @@ fn is_wire_identifier_shape(s: &str) -> bool {
 // Provenance and eligibility
 // ---------------------------------------------------------------------------
 
-fn check_provenance(run: &RunMeta, masterdata: &Masterdata) -> Result<(), SieWriteError> {
+pub(crate) fn check_provenance(
+    run: &RunMeta,
+    masterdata: &Masterdata,
+) -> Result<(), SieWriteError> {
     let p = &run.provenance;
     let pairs: [(&'static str, &str, &str); 7] = [
         ("chart_id", &p.chart_id, &masterdata.chart.chart_id),
@@ -434,10 +471,10 @@ pub fn write_sie4i(
     //    never dropped. The day tested is the booking day (SIE-DATE-01).
     let method = context.bookkeeping_method();
     let period = context.fiscal_period();
-    if let Some(v) = vouchers.iter().find(|v| {
-        let day = booking_date(v.case, method);
-        day < period.start || day > period.end
-    }) {
+    if let Some(v) = vouchers
+        .iter()
+        .find(|v| outside_fiscal_period(booking_date(v.case, method), period))
+    {
         return Err(SieWriteError::VoucherOutsideFiscalPeriod {
             case_seq: v.case.case_seq,
         });

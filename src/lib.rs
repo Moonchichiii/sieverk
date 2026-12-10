@@ -9,6 +9,7 @@ use codepage_437::{FromCp437, CP437_CONTROL};
 pub mod accounts;
 pub mod chart;
 pub mod completeness;
+pub mod decision;
 pub mod engine;
 pub mod export_context;
 pub mod metadata;

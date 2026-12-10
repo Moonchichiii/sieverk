@@ -1791,6 +1791,15 @@ pub fn canonical_snapshot_bytes(raw_json: &[u8]) -> Result<Vec<u8>, WorkspaceErr
     Ok(out)
 }
 
+/// The same canonical form for any JSON value (M2-DECIDE-01, the decision
+/// document): object keys sorted, compact separators, UTF-8 without ASCII
+/// escaping. Nothing is removed.
+pub fn canonical_json_bytes(value: &Value) -> Result<Vec<u8>, WorkspaceError> {
+    let mut out = Vec::new();
+    write_canonical(value, &mut out)?;
+    Ok(out)
+}
+
 fn write_canonical(value: &Value, out: &mut Vec<u8>) -> Result<(), WorkspaceError> {
     match value {
         Value::Object(map) => {
