@@ -10,11 +10,12 @@ use sieverk::accounts::{parse_accounts, AccountData};
 use sieverk::chart::MasterdataError;
 use sieverk::completeness::completeness_report;
 use sieverk::decision::{
-    decide_document, masterdata_identity, read_masterdata_files, version_bytes,
+    decide_document, engine_commit, masterdata_identity, read_masterdata_files, version_bytes,
 };
 use sieverk::decode_sie_bytes;
 use sieverk::engine::run_engine;
 use sieverk::export_context::VerifiedExportContext;
+use sieverk::ledger_export::{parse_ledger, write_ledger_sie4e, LEDGER_MANIFEST_FORMAT};
 use sieverk::metadata::{parse_metadata, Metadata};
 use sieverk::money::Ore;
 use sieverk::ruleset::load_masterdata;
@@ -22,7 +23,7 @@ use sieverk::sie_writer::{write_sie4i, ExportMetadata, ProgramId};
 use sieverk::snapshot::{parse_snapshot, Snapshot};
 use sieverk::validator::{validate, Report, Severity};
 use sieverk::vouchers::{parse_vouchers, VoucherData};
-use sieverk::workspace::{IngestOutcome, Workspace, WorkspaceError};
+use sieverk::workspace::{canonical_json_bytes, IngestOutcome, Workspace, WorkspaceError};
 
 struct Parsed {
     meta: Metadata,
@@ -116,6 +117,16 @@ fn main() -> ExitCode {
                 Err(e) => {
                     eprintln!("{e}");
                     eprintln!("{EXPORT_USAGE}");
+                    ExitCode::FAILURE
+                }
+            };
+        }
+        Some("export-ledger-sie") => {
+            return match parse_ledger_options(&argv[1..]) {
+                Ok(opts) => finish(export_ledger_sie(&opts)),
+                Err(e) => {
+                    eprintln!("{e}");
+                    eprintln!("{LEDGER_USAGE}");
                     ExitCode::FAILURE
                 }
             };
@@ -900,6 +911,182 @@ fn decide(opts: &DecideOptions) -> Result<String, String> {
         document.provenance.body_sha256,
         bytes.len(),
         decisions_sha256
+    ))
+}
+
+const LEDGER_USAGE: &str = "usage: sieverk export-ledger-sie --ledger <ledger.json> \
+--root <generated-dir> --workspace <new.duckdb> --out <file.SE> --manifest <file.json> \
+--generated-on YYYY-MM-DD";
+
+/// The complete, explicit input of one `export-ledger-sie` run.
+#[derive(Debug)]
+struct LedgerOptions {
+    ledger: PathBuf,
+    root: PathBuf,
+    workspace: PathBuf,
+    out: PathBuf,
+    manifest: PathBuf,
+    generated_on: NaiveDate,
+}
+
+/// Strict: each option exactly once, nothing unknown.
+fn parse_ledger_options(args: &[String]) -> Result<LedgerOptions, String> {
+    let opts = parse_options(
+        args,
+        &[
+            "--ledger",
+            "--root",
+            "--workspace",
+            "--out",
+            "--manifest",
+            "--generated-on",
+        ],
+    )?;
+    let generated_on = NaiveDate::parse_from_str(&opts[5], "%Y-%m-%d")
+        .map_err(|_| "--generated-on is not YYYY-MM-DD".to_string())?;
+    Ok(LedgerOptions {
+        ledger: PathBuf::from(&opts[0]),
+        root: PathBuf::from(&opts[1]),
+        workspace: PathBuf::from(&opts[2]),
+        out: PathBuf::from(&opts[3]),
+        manifest: PathBuf::from(&opts[4]),
+        generated_on,
+    })
+}
+
+/// A refusal of a whole `export-ledger-sie` run: a stable code in a fixed
+/// place, then a detail that names a position and never a content.
+fn ledger_refused(code: &str, detail: impl AsRef<str>) -> String {
+    format!("export-ledger-sie refused [{code}]: {}", detail.as_ref())
+}
+
+/// `export-ledger-sie` (LEDGER-SIE-01): a booked ledger, written as a complete
+/// SIE 4 file. No snapshot, no rule and no engine run: the caller's vouchers
+/// are serialised as they stand (`src/ledger_export.rs`). The masterdata is
+/// read for account names and account kinds only, and is identified exactly
+/// as `decide` identifies it. The workspace is this run's own scratch file for
+/// the digests and is removed again, whatever happens.
+/// stdout carries evidence only: never the identifier, the name or a text.
+fn export_ledger_sie(opts: &LedgerOptions) -> Result<String, String> {
+    let roles = [
+        Role::new(&opts.ledger, "<ledger>"),
+        Role::new(&opts.root, "<masterdata-root>"),
+        Role::new(&opts.workspace, "<workspace>"),
+        Role::new(&opts.out, "<out>"),
+        Role::new(&opts.manifest, "<manifest>"),
+    ];
+    require_private_dir(&opts.workspace, "<workspace>")
+        .and_then(|()| require_private_dir(&opts.out, "<out>"))
+        .and_then(|()| require_private_dir(&opts.manifest, "<manifest>"))
+        .map_err(|e| ledger_refused("OUTPUT_DIRECTORY_NOT_PRIVATE", e))?;
+    let raw = fs::read(&opts.ledger).map_err(|e| {
+        ledger_refused(
+            "LEDGER_UNREADABLE",
+            format!(
+                "could not read the ledger file: {}",
+                detail(&e.to_string(), &roles)
+            ),
+        )
+    })?;
+    let files = read_masterdata_files(&opts.root)
+        .map_err(|e| ledger_refused("MASTERDATA_INVALID", e.to_string()))?;
+    let masterdata = load_masterdata(&opts.root).map_err(|e| {
+        ledger_refused(
+            "MASTERDATA_INVALID",
+            format!("masterdata invalid: {}", masterdata_error(&e, &opts.root)),
+        )
+    })?;
+    // What was loaded is what is identified: the same bytes before and after.
+    if !read_masterdata_files(&opts.root).is_ok_and(|again| again == files) {
+        return Err(ledger_refused(
+            "MASTERDATA_CHANGED",
+            "the masterdata files changed while they were read",
+        ));
+    }
+    let workspace_refused =
+        |e: WorkspaceError| ledger_refused("WORKSPACE_REFUSED", workspace_error(&e, &roles));
+    let wal = wal_path(&opts.workspace);
+    let shares_a_path = [&opts.out, &opts.manifest]
+        .iter()
+        .any(|path| same_target(path, &opts.workspace) || same_target(path, &wal))
+        || same_target(&opts.out, &opts.manifest);
+    if shares_a_path {
+        return Err(ledger_refused(
+            "WORKSPACE_REFUSED",
+            "the workspace, the file and the manifest need three different paths",
+        ));
+    }
+    if fs::symlink_metadata(&wal).is_ok() {
+        return Err(ledger_refused(
+            "WORKSPACE_REFUSED",
+            "a side file of the workspace already exists — refusing to reuse or overwrite it",
+        ));
+    }
+    let document = parse_ledger(&raw).map_err(|e| ledger_refused(e.code, &e.detail))?;
+    let meta = ExportMetadata {
+        generated_on: opts.generated_on,
+        program: ProgramId {
+            name: "SIEverk".to_string(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        },
+    };
+    let export = write_ledger_sie4e(&document, &masterdata, &meta)
+        .map_err(|e| ledger_refused(e.code, &e.detail))?;
+    let created = Workspace::create(&opts.workspace).map_err(workspace_refused)?;
+    // Declared before the handle, so the handle is closed first and the work
+    // files are removed after it. They are never kept: they hold nothing.
+    let _own = OwnWorkspace::of(&opts.workspace);
+    let ws = created;
+    let identity = masterdata_identity(&ws, &files).map_err(workspace_refused)?;
+    let ledger_sha256 = ws.sha256_hex(&raw).map_err(workspace_refused)?;
+    let se_sha256 = ws.sha256_hex(&export.bytes).map_err(workspace_refused)?;
+    let commit = engine_commit();
+    let manifest = canonical_json_bytes(&serde_json::json!({
+        "format": LEDGER_MANIFEST_FORMAT,
+        "ledger_sha256": ledger_sha256,
+        "masterdata_sha256": identity.sha256,
+        "masterdata_files": identity.file_count,
+        "engine": {"version": env!("CARGO_PKG_VERSION"), "commit": commit},
+        "fiscal_period": {
+            "start": export.period_start.to_string(),
+            "end": export.period_end.to_string(),
+        },
+        "vouchers": export.vouchers,
+        "lines": export.lines,
+        "accounts": export.accounts,
+        "balance_accounts": export.balance_accounts,
+        "result_accounts": export.result_accounts,
+        "debit_ore": export.debit_ore,
+        "credit_ore": export.credit_ore,
+        "se_bytes": export.bytes.len(),
+        "se_sha256": se_sha256,
+    }))
+    .map_err(workspace_refused)?;
+    let manifest_sha256 = ws.sha256_hex(&manifest).map_err(workspace_refused)?;
+    ws.close().map_err(workspace_refused)?;
+    write_outputs(
+        &[(&opts.out, &export.bytes), (&opts.manifest, &manifest)],
+        &roles,
+    )
+    .map_err(|e| ledger_refused("OUTPUT_REFUSED", e))?;
+    Ok(format!(
+        "ledger_sha256={ledger_sha256}\nmasterdata_sha256={}\nengine_version={}\n\
+         engine_commit={}\nfiscal_period={}..{}\nvouchers={}\nlines={}\naccounts={}\n\
+         balance_accounts={}\nresult_accounts={}\ndebit_ore={}\ncredit_ore={}\n\
+         bytes={}\nse_sha256={se_sha256}\nmanifest_sha256={manifest_sha256}\n",
+        identity.sha256,
+        env!("CARGO_PKG_VERSION"),
+        commit.unwrap_or("unstated"),
+        export.period_start,
+        export.period_end,
+        export.vouchers,
+        export.lines,
+        export.accounts,
+        export.balance_accounts,
+        export.result_accounts,
+        export.debit_ore,
+        export.credit_ore,
+        export.bytes.len(),
     ))
 }
 

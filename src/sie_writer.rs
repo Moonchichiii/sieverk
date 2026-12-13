@@ -185,7 +185,7 @@ impl From<WorkspaceError> for SieWriteError {
 
 /// Validate a text field against the locked rules and return it quoted with
 /// `"` escaped as `\"`. Control characters and literal backslashes are refused.
-fn quoted(field: &str, text: &str) -> Result<String, SieWriteError> {
+pub(crate) fn quoted(field: &str, text: &str) -> Result<String, SieWriteError> {
     for (index, ch) in text.char_indices() {
         // The locked rule: ASCII 0–31 and 127 are refused. (C1 controls are
         // not representable in CP437 and fail at encoding instead.)
@@ -213,7 +213,7 @@ fn quoted(field: &str, text: &str) -> Result<String, SieWriteError> {
     Ok(out)
 }
 
-fn encode_line(field: &str, line: &str) -> Result<Vec<u8>, SieWriteError> {
+pub(crate) fn encode_line(field: &str, line: &str) -> Result<Vec<u8>, SieWriteError> {
     let bytes = match line.to_cp437(&CP437_CONTROL) {
         Ok(bytes) => bytes.into_owned(),
         Err(e) => {
@@ -253,7 +253,7 @@ fn encode_line(field: &str, line: &str) -> Result<Vec<u8>, SieWriteError> {
 
 /// Öre → SIE amount text: optional leading minus, integer kronor, `.`, exactly
 /// two öre digits. Never a plus sign, never a float.
-fn sie_amount(signed_ore: i64) -> String {
+pub(crate) fn sie_amount(signed_ore: i64) -> String {
     let abs = signed_ore.unsigned_abs();
     let sign = if signed_ore < 0 { "-" } else { "" };
     format!("{sign}{}.{:02}", abs / 100, abs % 100)
@@ -314,13 +314,13 @@ pub fn outside_fiscal_period(day: NaiveDate, period: FiscalPeriod) -> bool {
     day < period.start || day > period.end
 }
 
-fn sie_date(d: NaiveDate) -> String {
+pub(crate) fn sie_date(d: NaiveDate) -> String {
     d.format("%Y%m%d").to_string()
 }
 
 /// Defensive second layer (the snapshot parser has fully validated the
 /// identifier already): exact 11-byte ASCII `DDDDDD-DDDD`.
-fn is_wire_identifier_shape(s: &str) -> bool {
+pub(crate) fn is_wire_identifier_shape(s: &str) -> bool {
     let b = s.as_bytes();
     b.len() == 11
         && b[..6].iter().all(u8::is_ascii_digit)
