@@ -1171,6 +1171,26 @@ fn run_testgarden(db: &TempDb) -> (Workspace, sieverk::engine::RunEvidence) {
     (ws, ev)
 }
 
+/// As `run_testgarden`, with the condition of grus_och_material.default
+/// stated as a requirement the company-paid grus row confirms, so that the
+/// +0.30 row reaches the rounding exclusion as it did before
+/// CONDITIONAL-RULES-01.
+fn run_testgarden_with_confirmed_grus(db: &TempDb) -> (Workspace, sieverk::engine::RunEvidence) {
+    let mut md = masterdata();
+    md.ruleset
+        .cases
+        .iter_mut()
+        .find(|c| c.case_id == "grus_och_material.default")
+        .expect("case")
+        .requires = vec![sieverk::ruleset::Requirement {
+        fact: "payment_method".to_string(),
+        equals: "company_account".to_string(),
+    }];
+    let mut ws = ingest_testgarden(db);
+    let ev = run_engine(&mut ws, &md).expect("run_engine");
+    (ws, ev)
+}
+
 /// Snapshot of everything schema-v1 that Slice 2 must leave untouched.
 fn v1_state(
     ws: &Workspace,
@@ -1671,14 +1691,14 @@ fn s11_testgarden_persisted_counts_references_and_types() {
             .iter()
             .filter(|c| c.source == "receipt" && unmapped(c.case_seq))
             .count(),
-        17
+        19 // CONDITIONAL-RULES-01: + the two grus rows (unverified condition)
     );
     assert_eq!(
         cases
             .iter()
             .filter(|c| c.source == "income" && unmapped(c.case_seq))
             .count(),
-        3
+        4 // CONDITIONAL-RULES-01: + efterlikvid (unverified condition; unpaid and Manual before too)
     );
     let annat = cases
         .iter()
@@ -1850,6 +1870,9 @@ fn s13_public_api_round_trip_is_lossless() {
                 entry_type,
                 area,
                 has_image,
+                // Not a column of the persisted case: the fact stays in the
+                // snapshot row (CONDITIONAL-RULES-01).
+                business_use: _,
             } => {
                 assert_eq!(
                     (pc.total, pc.receipt_vat, pc.rounding, pc.net),
@@ -1883,6 +1906,8 @@ fn s13_public_api_round_trip_is_lossless() {
                 payment_date,
                 income_type,
                 document_count,
+                // As above; the counter key it selects is persisted.
+                payment_destination: _,
             } => {
                 assert_eq!(
                     (pc.ex_vat, pc.income_vat, pc.inc_vat, pc.payment_date),
@@ -2549,7 +2574,7 @@ fn c6_schema3_non_manual_zero_line_case_is_corrupt() {
     ];
     for (name, statement) in scenarios {
         let db = TempDb::new(name);
-        let (ws, _) = run_testgarden(&db);
+        let (ws, _) = run_testgarden_with_confirmed_grus(&db);
         ws.verify_run().expect("clean run verifies");
         sql(&ws, &statement);
         let e = ws.verify_run().expect_err(name);

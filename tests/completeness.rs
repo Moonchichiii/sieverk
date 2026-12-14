@@ -158,7 +158,9 @@ fn k1_testgarden_every_row_is_accounted_for_exactly_once() {
         r.export.voucher_case_seqs
     );
 
-    // The last formerly silent row: the +0.30 rounding receipt.
+    // The last formerly silent row: the +0.30 rounding receipt. Since
+    // CONDITIONAL-RULES-01 it is excluded one step earlier, by the blocking
+    // finding for its rule case's unverified condition — still explicit.
     let grus = rep
         .cases
         .iter()
@@ -168,7 +170,7 @@ fn k1_testgarden_every_row_is_accounted_for_exactly_once() {
     assert_eq!(
         grus.outcome,
         CaseOutcome::Excluded {
-            reason: Exclusion::RoundingNotImplemented
+            reason: Exclusion::BlockingFindings
         }
     );
     // Every exclusion is Manual with a reason; every voucher is not Manual.
@@ -180,12 +182,14 @@ fn k1_testgarden_every_row_is_accounted_for_exactly_once() {
     }
     assert_eq!(
         rep.excluded_by_reason(),
+        // CONDITIONAL-RULES-01: was (22, …, 1). The +0.30 grus row moved to
+        // the blocking findings; the 23 exclusions are the same 23 rows.
         vec![
-            (Exclusion::BlockingFindings, 22),
+            (Exclusion::BlockingFindings, 23),
             (Exclusion::ManualAutomation, 0),
             (Exclusion::EntityNotVatRegistered, 0),
             (Exclusion::VatBranchNotImplemented, 0),
-            (Exclusion::RoundingNotImplemented, 1),
+            (Exclusion::RoundingNotImplemented, 0),
         ]
     );
     // Amounts reconcile exactly per source.
@@ -228,10 +232,13 @@ fn k2_manifest_is_deterministic_and_carries_no_free_text() {
     assert_eq!(v["summary"]["vouchers"], 4);
     assert_eq!(v["summary"]["excluded"], 23);
     assert_eq!(v["summary"]["silent"], 0);
+    // CONDITIONAL-RULES-01: the +0.30 grus row is now among the blocking
+    // findings (22 + 1); the total of 23 exclusions is unchanged.
     assert_eq!(
         v["summary"]["excluded_by_reason"]["ROUNDING_NOT_IMPLEMENTED"],
-        1
+        0
     );
+    assert_eq!(v["summary"]["excluded_by_reason"]["BLOCKING_FINDINGS"], 23);
     let cases = v["cases"].as_array().expect("cases");
     assert_eq!(cases.len(), 27);
     for c in cases {

@@ -112,8 +112,13 @@ const TESTGARDEN: &str = "fixtures/snapshots/testgarden-2026-1.2.json";
 /// The Testgården export (synthetic masterdata, `--generated-on 2026-09-10`).
 const GOLDEN_SI_BYTES: usize = 789;
 const GOLDEN_SI_SHA256: &str = "97a4447b2663d0df482ca7861d4508b8f21e36bed17786fd045dd18b4fc92440";
+/// CONDITIONAL-RULES-01 changed this value on purpose (it was
+/// `658908eb…668f`): receipt:18 and income:4 carry one more finding, and
+/// receipt:18 is excluded as BLOCKING_FINDINGS instead of
+/// ROUNDING_NOT_IMPLEMENTED. The SI file — size and digest above — is
+/// byte-identical: the same four vouchers.
 const GOLDEN_MANIFEST_SHA256: &str =
-    "658908eb2ad97d719ed16542182c0c7d5ca3ef4cdb0e42ee7c85744028be668f";
+    "a87fdb8cf5eee739034da08b18f505e6b2c54549b35b94f74eacca5800faecc8";
 
 /// Said by every assertion of a `documents_known_gap` test when it fails.
 const GAP: &str = "this test documents a KNOWN GAP: what the engine does today. \

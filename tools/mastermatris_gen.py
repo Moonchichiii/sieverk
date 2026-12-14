@@ -104,6 +104,48 @@ class BuildFailure(Exception):
     """Hard validation failure — nothing is written."""
 
 
+# CONDITIONAL-RULES-01: columns a workbook may carry after its review columns.
+# A workbook without them is read as before and builds the same bytes.
+OPTIONAL_COLUMNS: dict[str, tuple[str, ...]] = {
+    "Momsregler": ("giltig_från_datum", "giltig_till_datum", "momsklass"),
+    "Redovisningsfall": ("maskinvillkor",),
+}
+FACT_NAME = re.compile(r"[a-z][a-z0-9_]*")
+# Income counter keys: unpaid, or where a paid income went (snapshot 1.3,
+# `income_entries[].payment_destination`). `betald` is the former key.
+PAYMENT_DESTINATIONS = ("company_account", "member_account", "forest_account", "private_account", "other", "unknown")
+INCOME_KEYS = ("obetald", "betald", *PAYMENT_DESTINATIONS)
+
+
+def parse_requirements(cell: str) -> list[dict[str, str]]:
+    """``faktum=värde; faktum=värde`` → the case's structured requirements.
+
+    Raises ValueError with a readable reason; nothing is guessed or repaired.
+    """
+    out: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for part in (p.strip() for p in cell.split(";")):
+        if not part:
+            continue
+        fact, sep, value = part.partition("=")
+        fact, value = fact.strip(), value.strip()
+        if not sep or not FACT_NAME.fullmatch(fact) or not value:
+            raise ValueError(f"ogiltigt maskinvillkor {part!r} (skrivs faktum=värde)")
+        if fact in seen:
+            raise ValueError(f"faktum {fact!r} anges två gånger")
+        seen.add(fact)
+        out.append({"fact": fact, "equals": value})
+    return out
+
+
+def _iso_day(text: str) -> bool:
+    try:
+        dt.date.fromisoformat(text)
+    except ValueError:
+        return False
+    return len(text) == 10
+
+
 @dataclass
 class Report:
     mode: str
@@ -163,14 +205,15 @@ def read_workbook(path: Path) -> dict[str, list[dict[str, str]]]:
         rows = list(ws.iter_rows(values_only=True))
         header = tuple(_cell(c) for c in (rows[0] if rows else ()))
         header = tuple(h for h in header if h)
-        if header != columns:
+        full = columns + OPTIONAL_COLUMNS.get(name, ())
+        if header not in (columns, full):
             raise BuildFailure(f"flik {name}: rubrikrad {header} matchar inte schema {columns}")
         out = []
         for raw in rows[1:]:
-            values = [_cell(c) for c in raw[: len(columns)]]
+            values = [_cell(c) for c in raw[: len(header)]]
             if all(v == "" for v in values):
                 continue
-            out.append(dict(zip(columns, values + [""] * (len(columns) - len(values)), strict=True)))
+            out.append(dict(zip(full, values + [""] * (len(full) - len(values)), strict=True)))
         sheets[name] = out
     return sheets
 
@@ -395,6 +438,14 @@ def validate(
         account_ok(r["momskonto"], f"Momsregler/{rid}", "V7", proposable_needed=False)
         if r["avdragsrätt"] not in DEDUCTIBILITY:
             rep.error("V7", f"Momsregler/{rid}: ogiltig avdragsrätt {r['avdragsrätt']!r}")
+        first, last = r.get("giltig_från_datum", ""), r.get("giltig_till_datum", "")
+        for label, day in (("giltig_från_datum", first), ("giltig_till_datum", last)):
+            if day and not _iso_day(day):
+                rep.error("V7", f"Momsregler/{rid}: {label} {day!r} är inte ÅÅÅÅ-MM-DD")
+        if first and last and _iso_day(first) and _iso_day(last) and first > last:
+            rep.error("V7", f"Momsregler/{rid}: giltig_från_datum ligger efter giltig_till_datum")
+        if rates == ["0"] and not r.get("momsklass", ""):
+            rep.error("V7", f"Momsregler/{rid}: en regel med enbart satsen 0 kräver momsklass")
         vat_rules[rid] = r
     _check_review(rep, "Momsregler", _live(sheets["Momsregler"]), "momsregel_id")
 
@@ -411,8 +462,13 @@ def validate(
             rep.error("V3", f"{where}: källa måste vara receipt eller income")
         if r["källa"] == "receipt" and r["nyckel"] not in payment_methods:
             rep.error("V2", f"{where}: payment_method saknas i exporten")
-        if r["källa"] == "income" and r["nyckel"] not in ("betald", "obetald"):
-            rep.error("V3", f"{where}: nyckel måste vara betald eller obetald")
+        if r["källa"] == "income" and r["nyckel"] not in INCOME_KEYS:
+            rep.error("V3", f"{where}: nyckel måste vara obetald eller en betalningsmottagare ({', '.join(PAYMENT_DESTINATIONS)})")
+        if r["källa"] == "income" and r["nyckel"] == "betald":
+            # Hard in --approved when the row names an account: approved masterdata
+            # never says what "paid" alone is posted to.
+            message = f"{where}: ett betaldatum visar inte vart betalningen gick – ange en betalningsmottagare; raden väljs bara för snapshots äldre än schema 1.3"
+            (rep.soft if r["konto"] else rep.warn)("V3", message)
         if r["bokföringsmetod"] and r["bokföringsmetod"] not in BOOKKEEPING:
             rep.error("V3", f"{where}: ogiltig bokföringsmetod")
         if r["automation"] not in AUTOMATIONS:
@@ -462,6 +518,16 @@ def validate(
             rep.error("V10", f"{where}: Conditional kräver villkor och kontrollfråga")
         if r["automation"] == "Manual" and not r["kontrollfråga"]:
             rep.error("V10", f"{where}: Manual kräver kontrollfråga")
+        try:
+            requirements = parse_requirements(r.get("maskinvillkor", ""))
+        except ValueError as exc:
+            requirements = []
+            rep.error("V10", f"{where}: {exc}")
+        if not requirements and r["konto"]:
+            if r["automation"] == "Conditional":
+                rep.warn("V10", f"{where}: Conditional utan maskinvillkor – motorn bokför inte fallet")
+            elif not _bool(r["är_default"]):
+                rep.warn("V10", f"{where}: fall utan maskinvillkor som inte är default väljs aldrig av motorn")
         if r["momsregel_id"] and vat_rules.get(r["momsregel_id"], {}).get("avdragsrätt") == "manuell" and r["automation"] == "Automatic":
             rep.error("V10", f"{where}: momsregel med avdragsrätt=manuell kan inte vara Automatic")
         cases[cid] = r
@@ -669,6 +735,9 @@ def emit(sheets: dict[str, list[dict[str, str]]], model: dict[str, Any], taxonom
                 "deductibility": r["avdragsrätt"],
                 "manual_review": _bool(r["manual_review"]),
                 "condition": r["villkor"] or None,
+                **({"valid_from": r["giltig_från_datum"]} if r.get("giltig_från_datum") else {}),
+                **({"valid_to": r["giltig_till_datum"]} if r.get("giltig_till_datum") else {}),
+                **({"classification": r["momsklass"]} if r.get("momsklass") else {}),
                 "review": _review(r),
             }
             for rid, r in sorted(model["vat_rules"].items())
@@ -723,6 +792,7 @@ def emit(sheets: dict[str, list[dict[str, str]]], model: dict[str, Any], taxonom
                 "condition": villkor or None,
                 "question": fraga or None,
                 "description": r["beskrivning"] or None,
+                **({"requires": parse_requirements(r["maskinvillkor"])} if r.get("maskinvillkor") else {}),
                 "review": _review(r),
             }
         )

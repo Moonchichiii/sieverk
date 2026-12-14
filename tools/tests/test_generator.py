@@ -28,6 +28,7 @@ from mastermatris_gen import (  # noqa: E402
     load_taxonomy,
     main,
     read_bas_table,
+    parse_requirements,
     read_workbook,
     validate,
 )
@@ -79,7 +80,14 @@ def find(rows, **match):
 
 def test_synthetic_workbook_is_clean_in_both_modes(sheets, taxonomy):
     assert errors(sheets, taxonomy, "draft").errors == []
-    assert errors(sheets, taxonomy, "approved").errors == []
+    # CONDITIONAL-RULES-01: the workbook's one finding in approved mode is its
+    # historical counter row income/betald → 1930. With a named destination
+    # instead, it is clean.
+    approved = errors(sheets, taxonomy, "approved").errors
+    assert len(approved) == 1 and approved[0].startswith("V3: Motkonton/income/betald"), approved
+    s = copy.deepcopy(sheets)
+    find(s["Motkonton"], källa="income", nyckel="betald")["nyckel"] = "company_account"
+    assert errors(s, taxonomy, "approved").errors == []
 
 
 @pytest.mark.parametrize(
@@ -295,8 +303,15 @@ def test_draft_downgrades_automatic_deterministically_with_both_v10_fields():
 
 
 def test_approved_emits_automatic_only_for_reviewed_cases_with_examples(sheets, taxonomy):
-    files, _ = build(WORKBOOK, TAXONOMY, "approved")
-    cases = {c["case_id"]: c["automation"] for c in json.loads(files["ruleset-2026.1.json"])["cases"]}
+    # CONDITIONAL-RULES-01: the tracked workbook's historical row income/betald → 1930 is
+    # refused in approved mode. The approved build is made from the same sheets with that
+    # one row naming a payment destination.
+    with pytest.raises(BuildFailure, match="income/betald"):
+        build(WORKBOOK, TAXONOMY, "approved")
+    named = copy.deepcopy(sheets)
+    find(named["Motkonton"], källa="income", nyckel="betald")["nyckel"] = "company_account"
+    files, _ = _emitted(named, taxonomy, "approved")
+    cases = {c["case_id"]: c["automation"] for c in files["ruleset-2026.1.json"]["cases"]}
     assert cases["bransle.default"] == "Automatic" and cases["skogsvard.default"] == "Automatic"
     assert cases["income.leveransvirke.default"] == "Automatic"
     assert cases["grus_och_material.default"] == "Conditional" and cases["annat_osakert.default"] == "Manual"
@@ -372,3 +387,116 @@ def test_emit_refuses_readme_without_required_keys(sheets, taxonomy):
     model = validate(s, taxonomy, rep)
     with pytest.raises(BuildFailure):
         emit(s, model, taxonomy, WORKBOOK, "0" * 64, "draft")
+
+
+# ---------------------------------------------------------------------------
+# CONDITIONAL-RULES-01: structured requirements, VAT validity, classification
+# ---------------------------------------------------------------------------
+
+
+def _emitted(sheets, taxonomy, mode="draft"):
+    s = copy.deepcopy(sheets)
+    rep = Report(mode=mode)
+    model = validate(s, taxonomy, rep)
+    assert rep.errors == [], rep.errors
+    files = emit(s, model, taxonomy, WORKBOOK, "0" * 64, mode)
+    return {name: json.loads(data) for name, data in files.items()}, rep
+
+
+def test_a_workbook_without_the_optional_columns_reads_them_as_empty(sheets):
+    assert {r["maskinvillkor"] for r in sheets["Redovisningsfall"]} == {""}
+    assert {(r["giltig_från_datum"], r["giltig_till_datum"], r["momsklass"]) for r in sheets["Momsregler"]} == {("", "", "")}
+
+
+def test_requirements_are_parsed_in_order_and_refused_when_malformed():
+    assert parse_requirements("") == []
+    assert parse_requirements("business_use=full; payment_method = company_account") == [
+        {"fact": "business_use", "equals": "full"},
+        {"fact": "payment_method", "equals": "company_account"},
+    ]
+    for bad in ("business_use", "=full", "business_use=", "Business=full", "a=1;a=2", "fuel use=machine"):
+        with pytest.raises(ValueError):
+            parse_requirements(bad)
+
+
+def test_requirements_reach_the_ruleset_and_absent_ones_leave_no_key(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    find(s["Redovisningsfall"], case_id="grus_och_material.default")["maskinvillkor"] = "anlaggning=underhall"
+    files, _ = _emitted(s, taxonomy)
+    cases = {c["case_id"]: c for c in next(v for k, v in files.items() if k.startswith("ruleset"))["cases"]}
+    assert cases["grus_och_material.default"]["requires"] == [{"fact": "anlaggning", "equals": "underhall"}]
+    assert "requires" not in cases["bransle.default"]
+
+
+def test_a_malformed_requirement_is_a_hard_error(sheets, taxonomy):
+    for mode in ("draft", "approved"):
+        s = copy.deepcopy(sheets)
+        find(s["Redovisningsfall"], case_id="bransle.default")["maskinvillkor"] = "helt för verksamheten"
+        assert any(e.startswith("V10") and "maskinvillkor" in e for e in errors(s, taxonomy, mode).errors)
+
+
+def test_an_authored_conditional_case_without_requirements_is_reported(sheets, taxonomy):
+    warnings = errors(sheets, taxonomy, "draft").warnings
+    assert any("grus_och_material.default" in w and "motorn bokför inte fallet" in w for w in warnings)
+    assert any("income.efterlikvid.default" in w and "motorn bokför inte fallet" in w for w in warnings)
+    s = copy.deepcopy(sheets)
+    find(s["Redovisningsfall"], case_id="grus_och_material.default")["maskinvillkor"] = "anlaggning=underhall"
+    assert not any("grus_och_material.default" in w for w in errors(s, taxonomy, "draft").warnings)
+
+
+def test_a_non_default_case_without_requirements_is_reported_as_never_selected(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    extra = {**find(s["Redovisningsfall"], case_id="bransle.default"), "case_id": "bransle.maskin", "är_default": "false"}
+    s["Redovisningsfall"].append(extra)
+    assert any("bransle.maskin" in w and "väljs aldrig" in w for w in errors(s, taxonomy, "draft").warnings)
+
+
+def test_income_counter_keys_are_unpaid_or_a_payment_destination(sheets, taxonomy):
+    paid = find(sheets["Motkonton"], källa="income", nyckel="betald")
+    for key in ("company_account", "member_account", "forest_account", "private_account", "other", "unknown"):
+        s = copy.deepcopy(sheets)
+        s["Motkonton"].append({**paid, "nyckel": key})
+        rep = errors(s, taxonomy, "draft")
+        assert rep.errors == [], (key, rep.errors)
+        assert not any(f"income/{key}" in w for w in rep.warnings)
+    s = copy.deepcopy(sheets)
+    s["Motkonton"].append({**paid, "nyckel": "bank"})
+    assert any(e.startswith("V3") and "income/bank" in e for e in errors(s, taxonomy, "draft").errors)
+
+
+def test_the_paid_income_row_is_a_warning_in_draft_and_an_error_in_approved(sheets, taxonomy):
+    assert any("Motkonton/income/betald" in w and "betalningsmottagare" in w for w in errors(sheets, taxonomy, "draft").warnings)
+    assert any("Motkonton/income/betald" in e for e in errors(sheets, taxonomy, "approved").errors)
+    # Without an account the row posts nothing in any mode: a warning only.
+    s = copy.deepcopy(sheets)
+    find(s["Motkonton"], källa="income", nyckel="betald").update({"konto": "", "automation": "Manual", "fråga": "Vart gick betalningen?"})
+    assert not any("income/betald" in e for e in errors(s, taxonomy, "approved").errors)
+
+
+@pytest.mark.parametrize(
+    "mutate",
+    [
+        lambda r: r.__setitem__("giltig_från_datum", "2026-4-1"),
+        lambda r: r.__setitem__("giltig_till_datum", "april 2026"),
+        lambda r: (r.__setitem__("giltig_från_datum", "2026-04-01"), r.__setitem__("giltig_till_datum", "2026-03-31")),
+        lambda r: r.__setitem__("tillåtna_satser", "0"),  # no classification
+    ],
+)
+def test_vat_validity_and_zero_rate_rules_are_validated(sheets, taxonomy, mutate):
+    s = copy.deepcopy(sheets)
+    mutate(find(s["Momsregler"], momsregel_id="ing12"))
+    assert any(e.startswith("V7") and "ing12" in e for e in errors(s, taxonomy, "draft").errors)
+
+
+def test_vat_validity_and_classification_reach_the_vat_file(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    rule = find(s["Momsregler"], momsregel_id="ing12")
+    rule.update({"giltig_från_datum": "2026-04-01", "giltig_till_datum": "2027-12-31"})
+    zero = {**rule, "momsregel_id": "ing_utan_moms", "tillåtna_satser": "0", "avdragsrätt": "ingen",
+            "giltig_från_datum": "", "giltig_till_datum": "", "momsklass": "undantagen"}
+    s["Momsregler"].append(zero)
+    files, _ = _emitted(s, taxonomy)
+    rules = {r["id"]: r for r in next(v for k, v in files.items() if k.startswith("vat"))["rules"]}
+    assert (rules["ing12"]["valid_from"], rules["ing12"]["valid_to"]) == ("2026-04-01", "2027-12-31")
+    assert rules["ing_utan_moms"]["classification"] == "undantagen"
+    assert not {"valid_from", "valid_to", "classification"} & set(rules["ing25"])

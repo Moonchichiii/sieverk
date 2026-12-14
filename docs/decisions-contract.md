@@ -367,3 +367,22 @@ SIEVERK_BUILD_COMMIT=<40 lowercase hex digits> cargo build --release --locked
   that commit. That is the build's responsibility: a build that fetches the pinned commit and
   states the same value meets it. No build of SkogsKvitto sets the variable today — its pin
   names an engine without `decide`, and a new pin is a separate decision.
+
+## 10. Findings after CONDITIONAL-RULES-01
+
+No finding code and no stop code was added. Three existing codes cover more
+than they did; each stays blocking and each still ends the row as
+`BLOCKING_FINDINGS` with zero lines.
+
+| Code | Also raised when | `question` |
+|---|---|---|
+| `UNMAPPED_CATEGORY` | the rule case that would apply requires a fact the row does not confirm; the default case is Conditional by its author with a free-text condition and no structured requirement; the row's `business_use` is `partial` or `unknown` | the rule case's control question, when it has one |
+| `UNRESOLVED_COUNTER_ACCOUNT` | an income in a schema-1.3 snapshot has a payment date and no confirmed payment destination | the counter row's question, when a row was selected |
+| `UNRESOLVED_VAT` | the VAT rule has a validity period and the row carries no verified tax point, or the tax point lies outside it | – |
+
+`rule_case_id` names the case that would have applied also when it was
+refused. More than one specific rule case with every requirement confirmed is
+not a finding but a failed run (`AmbiguousRuleCase`): no precedence exists.
+
+A consumer that showed these codes before needs no change to keep working.
+To let a user complete a row it reads `message` and `question`.

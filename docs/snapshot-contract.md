@@ -306,3 +306,55 @@ Reference fixtures: `fixtures/snapshots/minimal-1.0.json`,
 ---
 *v1.3 (+ §9.6 SV-01b), 2026-09-01. Change protocol unchanged: bump `schema_version`, engine keeps
 parsers for old versions until confirmed unused.*
+
+## 10. Amendment log — schema `"1.3"` (confirmed facts, CONDITIONAL-RULES-01)
+
+Schema `"1.3"` is schema `"1.2"` plus two optional row fields. Both are the
+user's own answers in SkogsKvitto; neither is an account, a share or a VAT
+statement. `null` and an absent key mean the same thing: the question was
+never asked. The engine fills in no default for either.
+
+| Field | Values | Meaning |
+|---|---|---|
+| `receipts[].business_use` | `full`, `partial`, `unknown`, `null` | Whether the expense belongs to the business. |
+| `income_entries[].payment_destination` | `company_account`, `member_account`, `forest_account`, `private_account`, `other`, `unknown`, `null` | Where a paid income was received. Requires a `payment_date`. |
+
+Rules at the conversion boundary (`src/snapshot.rs`):
+
+- A value outside the list is refused.
+- Either field in a snapshot of schema `"1.0"`–`"1.2"` is refused; it is not
+  read as if it meant something there.
+- `payment_destination` on an income without `payment_date` is refused.
+
+What the engine does with them (`src/engine.rs`, `row_facts`):
+
+- A receipt whose `business_use` is `partial` or `unknown` is not posted:
+  `UNMAPPED_CATEGORY` (blocking). No split is computed; `business_use` decides
+  whether the row may be posted at all and never touches the VAT amount.
+- `null` is not an answer, and the engine does not treat it as one. Whether a
+  row that was never asked may be posted is decided by its rule case: a case
+  that needs the whole expense to be the business's states the requirement
+  `business_use=full` in masterdata, and is then applied only to rows that
+  confirm it. (`category_context.requires_business_share` is true for 47 of
+  the 51 categories of taxonomy 1.0; which of them need the confirmation is
+  an accounting decision and therefore masterdata, not engine code.)
+- In a schema-`"1.3"` snapshot a paid income selects the counter row whose key
+  is its `payment_destination`. Without one it selects no row and gets
+  `UNRESOLVED_COUNTER_ACCOUNT` (blocking): a payment date says that the money
+  came, not where it went. An unpaid income keeps the key `obetald`.
+- A snapshot of schema `"1.0"`–`"1.2"` could never state a destination. Its
+  paid incomes keep the key they always had, `betald`, so that an older
+  snapshot gives the decisions it gave when it was written. Approved
+  masterdata may not give that key an account (refused at load), so the
+  reading exists for draft masterdata and historical evidence only.
+
+A consumer that pins an engine with this amendment sends schema `"1.3"`. From
+that point a payment date alone selects no account for any row it sends.
+
+Not in schema `"1.3"`: a verified tax point, and answers to category-specific
+control questions. A VAT rule with a validity period and a rule case that
+requires such an answer are therefore applied to no row (see
+`mastermatris-v1.2-amendment.md` §E).
+
+A workspace file written before this amendment has no column for the two
+facts and is refused on open.

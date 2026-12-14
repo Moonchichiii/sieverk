@@ -13,7 +13,22 @@ use serde::{Deserialize, Deserializer};
 
 use crate::money::Ore;
 
-const SUPPORTED_SCHEMAS: [&str; 3] = ["1.0", "1.1", "1.2"];
+const SUPPORTED_SCHEMAS: [&str; 4] = ["1.0", "1.1", "1.2", "1.3"];
+/// The schema that carries the two confirmed facts below (CONDITIONAL-RULES-01).
+const SCHEMA_CONFIRMED_FACTS: &str = "1.3";
+/// `receipts[].business_use`: the user's answer to whether the expense is the
+/// business's. Never a share and never a statement about VAT.
+pub const BUSINESS_USE_VALUES: [&str; 3] = ["full", "partial", "unknown"];
+/// `income_entries[].payment_destination`: the user's answer to where a paid
+/// income was received. Never an account number.
+pub const PAYMENT_DESTINATIONS: [&str; 6] = [
+    "company_account",
+    "member_account",
+    "forest_account",
+    "private_account",
+    "other",
+    "unknown",
+];
 
 /// Schema 1.2 (SK-SIE-BRIDGE-03): accounting identity + fiscal period.
 const SCHEMA_ACCOUNTING_IDENTITY: &str = "1.2";
@@ -198,6 +213,8 @@ pub struct Receipt {
     pub category_context: Option<CategoryContext>,
     /// Schema 1.1 only.
     pub payment_method: Option<String>,
+    /// Schema 1.3 only; `None` = the question was never asked.
+    pub business_use: Option<String>,
     pub total_amount: Ore,
     pub vat_amount: Ore,
     pub rounding_amount: Ore,
@@ -230,6 +247,8 @@ pub struct IncomeEntry {
     pub amount_inc_vat: Ore,
     pub invoice_number: Option<String>,
     pub payment_date: Option<String>,
+    /// Schema 1.3 only; `None` = unpaid, or the question was never asked.
+    pub payment_destination: Option<String>,
     pub document_count: u32,
 }
 
@@ -375,6 +394,8 @@ struct RawReceipt {
     category_context: Option<CategoryContext>,
     #[serde(default)]
     payment_method: Option<String>,
+    #[serde(default)]
+    business_use: Option<String>,
     total_amount: String,
     vat_amount: String,
     rounding_amount: String,
@@ -404,6 +425,8 @@ struct RawIncomeEntry {
     invoice_number: Option<String>,
     #[serde(default)]
     payment_date: Option<String>,
+    #[serde(default)]
+    payment_destination: Option<String>,
     document_count: u32,
 }
 
@@ -450,6 +473,40 @@ fn sub(a: Ore, b: Ore) -> Option<Ore> {
 
 fn add(a: Ore, b: Ore) -> Option<Ore> {
     a.0.checked_add(b.0).map(Ore)
+}
+
+/// Whether a snapshot of this schema can state the confirmed facts. From such
+/// a schema on, a missing answer is a missing answer; an older snapshot was
+/// never able to give one and keeps the reading it always had.
+pub fn states_confirmed_facts(schema_version: &str) -> bool {
+    schema_version == SCHEMA_CONFIRMED_FACTS
+}
+
+/// A confirmed fact is one of its contract values, and exists only in the
+/// schema that defines it: an older snapshot that carries one is refused
+/// rather than read as if the field meant something there.
+fn confirmed_fact(
+    path: &str,
+    value: &Option<String>,
+    allowed: &[&str],
+    schema_version: &str,
+) -> Result<(), SnapshotError> {
+    let Some(text) = value else {
+        return Ok(());
+    };
+    if schema_version != SCHEMA_CONFIRMED_FACTS {
+        return Err(err(
+            path,
+            format!("requires schema {SCHEMA_CONFIRMED_FACTS}, snapshot is {schema_version}"),
+        ));
+    }
+    if !allowed.contains(&text.as_str()) {
+        return Err(err(
+            path,
+            format!("unknown value (allowed: {})", allowed.join(", ")),
+        ));
+    }
+    Ok(())
 }
 
 fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
@@ -507,6 +564,12 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
                 ),
             ));
         }
+        confirmed_fact(
+            &at("business_use"),
+            &r.business_use,
+            &BUSINESS_USE_VALUES,
+            &raw.schema_version,
+        )?;
         receipts.push(Receipt {
             id: r.id,
             source_key: r.source_key,
@@ -519,6 +582,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             category: r.category,
             category_context: r.category_context,
             payment_method: r.payment_method,
+            business_use: r.business_use,
             total_amount,
             vat_amount,
             rounding_amount,
@@ -546,6 +610,18 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
                 ),
             ));
         }
+        confirmed_fact(
+            &at("payment_destination"),
+            &e.payment_destination,
+            &PAYMENT_DESTINATIONS,
+            &raw.schema_version,
+        )?;
+        if e.payment_destination.is_some() && e.payment_date.is_none() {
+            return Err(err(
+                at("payment_destination"),
+                "a payment destination requires a payment_date",
+            ));
+        }
         income_entries.push(IncomeEntry {
             id: e.id,
             source_key: e.source_key,
@@ -559,6 +635,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             amount_inc_vat,
             invoice_number: e.invoice_number,
             payment_date: e.payment_date,
+            payment_destination: e.payment_destination,
             document_count: e.document_count,
         });
     }
@@ -606,7 +683,8 @@ fn identity_and_period(
     identity: Option<Option<RawAccountingIdentity>>,
     period: Option<Option<RawFiscalPeriod>>,
 ) -> Result<IdentityParts, SnapshotError> {
-    if schema != SCHEMA_ACCOUNTING_IDENTITY {
+    // Schema 1.3 is schema 1.2 plus the confirmed facts: the same key rules.
+    if schema != SCHEMA_ACCOUNTING_IDENTITY && schema != SCHEMA_CONFIRMED_FACTS {
         if identity.is_some() {
             return Err(err(
                 "entity.accounting_identity",

@@ -219,6 +219,8 @@ pub struct ReceiptRow {
     pub has_image: bool,
     pub confirmed_at: Option<String>,
     pub selector_position: i32,
+    /// Snapshot 1.3: `full` / `partial` / `unknown`; `None` = never asked.
+    pub business_use: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -237,6 +239,8 @@ pub struct IncomeRow {
     pub payment_date: Option<NaiveDate>,
     pub document_count: i32,
     pub snapshot_position: i32,
+    /// Snapshot 1.3: where a paid income was received; `None` = not stated.
+    pub payment_destination: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -316,7 +320,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     note                     TEXT,
     has_image                BOOLEAN NOT NULL,
     confirmed_at             TEXT,
-    selector_position        INTEGER NOT NULL
+    selector_position        INTEGER NOT NULL,
+    business_use             TEXT
 );
 CREATE TABLE IF NOT EXISTS income_entries (
     id                 BIGINT  PRIMARY KEY,
@@ -332,7 +337,8 @@ CREATE TABLE IF NOT EXISTS income_entries (
     invoice_number     TEXT,
     payment_date       DATE,
     document_count     INTEGER NOT NULL,
-    snapshot_position  INTEGER NOT NULL
+    snapshot_position  INTEGER NOT NULL,
+    payment_destination TEXT
 );
 CREATE TABLE IF NOT EXISTS audit_chain (
     seq              INTEGER PRIMARY KEY,
@@ -528,15 +534,34 @@ pub const SLICE3_FINDING_SEVERITY: [(&str, &str); 7] = [
     ("MISSING_EVIDENCE", "warning"),
 ];
 
-/// SIE-INCOME-01 / D-INC: the income counter-row key is derived from the
-/// income's `payment_date` alone — `betald` when a payment date exists,
-/// otherwise `obetald`. Used by the engine to select the row and by
-/// `check_run_rows` to verify a persisted income counter reference.
-pub fn income_counter_key(payment_date: Option<NaiveDate>) -> &'static str {
-    if payment_date.is_some() {
-        "betald"
-    } else {
-        "obetald"
+/// The counter-row key of an unpaid income.
+pub const INCOME_KEY_UNPAID: &str = "obetald";
+/// The key a paid income had while the snapshot could not say where the money
+/// went (schema 1.0–1.2). Derived for those snapshots only.
+pub const INCOME_KEY_PAID_LEGACY: &str = "betald";
+
+/// The income counter-row key (SIE-INCOME-01 / D-INC, as amended by
+/// CONDITIONAL-RULES-01). An unpaid income has the key `obetald`.
+///
+/// In a snapshot that states confirmed facts (schema 1.3), a paid income has
+/// the key of its confirmed payment destination and no key at all without
+/// one: a payment date says that the money came, not where it went.
+///
+/// A snapshot of schema 1.0–1.2 could never state a destination. Its paid
+/// incomes keep the key they always had, `betald`, so that an older snapshot
+/// gives the decisions it gave when it was written.
+///
+/// Used by the engine to select the row and by `check_run_rows` to verify a
+/// persisted reference.
+pub fn income_counter_key(
+    payment_date: Option<NaiveDate>,
+    payment_destination: Option<&str>,
+    states_confirmed_facts: bool,
+) -> Option<&str> {
+    match (payment_date, states_confirmed_facts) {
+        (None, _) => Some(INCOME_KEY_UNPAID),
+        (Some(_), true) => payment_destination,
+        (Some(_), false) => Some(INCOME_KEY_PAID_LEGACY),
     }
 }
 
@@ -735,6 +760,19 @@ impl Workspace {
             return Err(WorkspaceError::Corrupt(format!(
                 "snapshot_meta must have 0 or 1 rows, found {snapshots}"
             )));
+        }
+        // CONDITIONAL-RULES-01: a file written before the two confirmed facts
+        // existed has no column for them. It is refused, never read as if
+        // every answer were missing.
+        for (table, column) in [
+            ("receipts", "business_use"),
+            ("income_entries", "payment_destination"),
+        ] {
+            if self.column_type(table, column).is_err() {
+                return Err(WorkspaceError::Corrupt(format!(
+                    "{table}.{column} is missing: the workspace was written by an older build"
+                )));
+            }
         }
         if is_run_schema(found) {
             self.verify_engine_container(snapshots)?;
@@ -1068,8 +1106,8 @@ impl Workspace {
         let mut stmt = self.conn.prepare(
             "SELECT id, source_key, property_id, ordinal_number, vendor, date, category, entry_type, \
              area, requires_business_share, investment_risk, vat_check, sensitive, total_ore, vat_ore, \
-             rounding_ore, net_ore, payment_method, note, has_image, confirmed_at, selector_position \
-             FROM receipts ORDER BY selector_position",
+             rounding_ore, net_ore, payment_method, note, has_image, confirmed_at, selector_position, \
+             business_use FROM receipts ORDER BY selector_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ReceiptRow {
@@ -1095,6 +1133,7 @@ impl Workspace {
                 has_image: r.get(19)?,
                 confirmed_at: r.get(20)?,
                 selector_position: r.get(21)?,
+                business_use: r.get(22)?,
             })
         })?;
         collect(rows)
@@ -1106,7 +1145,7 @@ impl Workspace {
         let mut stmt = self.conn.prepare(
             "SELECT id, source_key, property_id, income_type, date, buyer_name, description, \
              ex_vat_ore, vat_ore, inc_vat_ore, invoice_number, payment_date, document_count, \
-             snapshot_position FROM income_entries ORDER BY snapshot_position",
+             snapshot_position, payment_destination FROM income_entries ORDER BY snapshot_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(IncomeRow {
@@ -1124,6 +1163,7 @@ impl Workspace {
                 payment_date: r.get(11)?,
                 document_count: r.get(12)?,
                 snapshot_position: r.get(13)?,
+                payment_destination: r.get(14)?,
             })
         })?;
         collect(rows)
@@ -1466,8 +1506,13 @@ impl Workspace {
             cases,
             findings,
             lines,
-            &receipts,
-            &incomes,
+            SourceRows {
+                receipts: &receipts,
+                incomes: &incomes,
+                states_confirmed_facts: crate::snapshot::states_confirmed_facts(
+                    &self.read_meta()?.schema_version,
+                ),
+            },
         )?;
 
         // The transaction.
@@ -1517,8 +1562,13 @@ impl Workspace {
             &cases,
             &findings,
             &lines,
-            &receipts,
-            &incomes,
+            SourceRows {
+                receipts: &receipts,
+                incomes: &incomes,
+                states_confirmed_facts: crate::snapshot::states_confirmed_facts(
+                    &self.read_meta()?.schema_version,
+                ),
+            },
         )?;
         if meta.decision_sha256.len() != 64
             || !meta
@@ -1694,6 +1744,7 @@ fn append_snapshot(
                 r.has_image,
                 r.confirmed_at.as_deref(),
                 i as i32,
+                r.business_use.as_deref(),
             ])?;
         }
         app.flush()?;
@@ -1717,6 +1768,7 @@ fn append_snapshot(
                 paid,
                 e.document_count as i32,
                 i as i32,
+                e.payment_destination.as_deref(),
             ])?;
         }
         app.flush()?;
@@ -2148,6 +2200,15 @@ fn rank_of(code: &str) -> Option<usize> {
     FINDING_CODE_RANK.iter().position(|c| *c == code)
 }
 
+/// The snapshot rows a run is checked against, and whether their snapshot
+/// states confirmed facts (which decides the key of a paid income).
+#[derive(Clone, Copy)]
+struct SourceRows<'a> {
+    receipts: &'a [ReceiptRow],
+    incomes: &'a [IncomeRow],
+    states_confirmed_facts: bool,
+}
+
 /// Every structural rule a run of a supported schema (2 or 3) must satisfy,
 /// applied to rows exactly as given (input to `persist_run`, or readback in
 /// `verify_run`). Nothing is sorted or repaired; the first violation is
@@ -2158,9 +2219,13 @@ fn check_run_rows(
     cases: &[PersistedCase],
     findings: &[PersistedFinding],
     lines: &[PersistedLine],
-    receipts: &[ReceiptRow],
-    incomes: &[IncomeRow],
+    source: SourceRows<'_>,
 ) -> Result<(), WorkspaceError> {
+    let SourceRows {
+        receipts,
+        incomes,
+        states_confirmed_facts,
+    } = source;
     // Schema 2 (Slice-2 evidence) never carries lines; schema 3 may.
     if schema == WORKSPACE_SCHEMA_ENGINE && !lines.is_empty() {
         return Err(corrupt(format!(
@@ -2235,10 +2300,15 @@ fn check_run_rows(
                             "case {i}: income counter reference is not allowed in Slice 2"
                         )));
                     }
-                    let expected = income_counter_key(c.payment_date);
-                    if key != expected {
+                    let destination = incomes
+                        .iter()
+                        .find(|e| e.id == c.row_id)
+                        .and_then(|e| e.payment_destination.as_deref());
+                    let expected =
+                        income_counter_key(c.payment_date, destination, states_confirmed_facts);
+                    if expected != Some(key.as_str()) {
                         return Err(corrupt(format!(
-                            "case {i}: income counter_key {key} != {expected} derived from payment_date"
+                            "case {i}: income counter_key {key} is not the key derived from payment_date and payment_destination"
                         )));
                     }
                     continue;

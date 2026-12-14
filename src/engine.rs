@@ -44,7 +44,7 @@
 //! Money stays `Ore(i64)`; every check uses checked i64 arithmetic. Nothing
 //! here ever reads the snapshot JSON again.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt;
 
 use chrono::NaiveDate;
@@ -98,6 +98,8 @@ pub enum SourceFacts {
         entry_type: String,
         area: String,
         has_image: bool,
+        /// Snapshot 1.3; `None` = the question was never asked.
+        business_use: Option<String>,
     },
     Income {
         ex_vat: Ore,
@@ -106,6 +108,8 @@ pub enum SourceFacts {
         payment_date: Option<NaiveDate>,
         income_type: String,
         document_count: i32,
+        /// Snapshot 1.3; `None` = unpaid, or never stated.
+        payment_destination: Option<String>,
     },
 }
 
@@ -127,6 +131,10 @@ pub struct EngineCase {
     pub subject: Option<String>,
     pub context: CaseContext,
     pub facts: SourceFacts,
+    /// Whether the snapshot is of a schema that states confirmed facts
+    /// (`snapshot::states_confirmed_facts`). It decides how a missing answer
+    /// is read, never what an answer is.
+    pub states_confirmed_facts: bool,
 }
 
 /// The locked lifecycle. Confidence order: Automatic > Conditional > Manual.
@@ -275,6 +283,12 @@ pub enum EngineError {
         key: String,
         candidates: usize,
     },
+    /// More than one specific rule case has every requirement confirmed.
+    AmbiguousRuleCase {
+        case_seq: i32,
+        subject: String,
+        candidates: usize,
+    },
     ProposalGuard {
         case_seq: i32,
         account: String,
@@ -325,6 +339,14 @@ impl fmt::Display for EngineError {
             } => write!(
                 f,
                 "case {case_seq}: {candidates} counter rules match payment_method {key:?}; refusing to choose"
+            ),
+            Self::AmbiguousRuleCase {
+                case_seq,
+                subject,
+                candidates,
+            } => write!(
+                f,
+                "case {case_seq}: {candidates} rule cases for {subject:?} have every requirement confirmed; refusing to choose"
             ),
             Self::ProposalGuard {
                 case_seq,
@@ -404,6 +426,8 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
         .collect();
     let receipts = workspace.read_receipts()?;
     let incomes = workspace.read_income_entries()?;
+    let states_confirmed_facts =
+        crate::snapshot::states_confirmed_facts(&workspace.read_meta()?.schema_version);
 
     let mut cases = Vec::with_capacity(receipts.len() + incomes.len());
     let mut case_seq: i32 = 0;
@@ -454,7 +478,9 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 entry_type: r.entry_type.clone(),
                 area: r.area.clone(),
                 has_image: r.has_image,
+                business_use: r.business_use.clone(),
             },
+            states_confirmed_facts,
         });
         case_seq += 1;
     }
@@ -494,7 +520,9 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 payment_date: e.payment_date,
                 income_type: e.income_type.clone(),
                 document_count: e.document_count,
+                payment_destination: e.payment_destination.clone(),
             },
+            states_confirmed_facts,
         });
         case_seq += 1;
     }
@@ -578,6 +606,176 @@ fn default_rule_case<'a>(case: &EngineCase, masterdata: &'a Masterdata) -> Optio
     }
 }
 
+// ---------------------------------------------------------------------------
+// CONDITIONAL-RULES-01 — confirmed facts, and the rule case they select
+// ---------------------------------------------------------------------------
+
+/// Fact names a rule case may require. A name outside what `row_facts`
+/// returns is a fact the snapshot does not carry: it is never confirmed, and
+/// a case that requires it is never posted.
+pub const FACT_PAYMENT_METHOD: &str = "payment_method";
+pub const FACT_PAID: &str = "paid";
+pub const FACT_BUSINESS_USE: &str = "business_use";
+pub const FACT_PAYMENT_DESTINATION: &str = "payment_destination";
+/// The value of `business_use` that says the whole expense is the business's.
+/// The fact decides whether a row may be posted at all; it is never a VAT
+/// deduction share, and no split is ever computed from it.
+pub const BUSINESS_USE_FULL: &str = "full";
+
+/// What the row itself states, as `fact → value`. Only facts the snapshot
+/// carries appear: a receipt's payment method and business use, whether an
+/// income has a payment date, and where a paid income went. A fact the user
+/// was never asked for is absent — nothing is inferred, no default filled in.
+pub fn row_facts(case: &EngineCase) -> BTreeMap<&'static str, String> {
+    let mut facts = BTreeMap::new();
+    match &case.facts {
+        SourceFacts::Receipt {
+            payment_method,
+            business_use,
+            ..
+        } => {
+            if let Some(method) = payment_method {
+                facts.insert(FACT_PAYMENT_METHOD, method.clone());
+            }
+            if let Some(answer) = business_use {
+                facts.insert(FACT_BUSINESS_USE, answer.clone());
+            }
+        }
+        SourceFacts::Income {
+            payment_date,
+            payment_destination,
+            ..
+        } => {
+            let paid = if payment_date.is_some() { "yes" } else { "no" };
+            facts.insert(FACT_PAID, paid.to_string());
+            if let Some(destination) = payment_destination {
+                facts.insert(FACT_PAYMENT_DESTINATION, destination.clone());
+            }
+        }
+    }
+    facts
+}
+
+/// The verified tax point of a row. The snapshot carries none: the document
+/// date is not taken as one. A VAT rule with a validity period therefore
+/// applies to no row until the snapshot contract carries the fact.
+fn verified_tax_point(_case: &EngineCase) -> Option<NaiveDate> {
+    None
+}
+
+/// The requirements of `rule` that the row does not confirm, as readable
+/// `fact=value` pairs in the rule's own order.
+fn unconfirmed(rule: &RuleCase, facts: &BTreeMap<&'static str, String>) -> Vec<String> {
+    rule.requires
+        .iter()
+        .filter(|req| facts.get(req.fact.as_str()) != Some(&req.equals))
+        .map(|req| format!("{}={}", req.fact, req.equals))
+        .collect()
+}
+
+/// The outcome of choosing a rule case for one row.
+enum RuleSelection<'a> {
+    /// The case to apply.
+    Selected(&'a RuleCase),
+    /// The case that would apply, and why it may not be applied.
+    Unconfirmed(&'a RuleCase, String),
+    /// The subject has no default case (or the row has no subject).
+    Unmapped,
+}
+
+/// Rule-case selection within one subject. A non-default case is chosen only
+/// when it states requirements and the row confirms every one of them; two
+/// such cases are a structural error, never a precedence. Otherwise the
+/// default case applies — unless it requires something unconfirmed, or its
+/// author's condition is free text that nothing has verified.
+fn select_rule_case<'a>(
+    case: &EngineCase,
+    masterdata: &'a Masterdata,
+) -> Result<RuleSelection<'a>, EngineError> {
+    let Some(subject) = case.subject.as_deref() else {
+        return Ok(RuleSelection::Unmapped);
+    };
+    let facts = row_facts(case);
+    let specific: Vec<&RuleCase> = masterdata
+        .cases_for(case.source.key_prefix(), subject)
+        .into_iter()
+        .filter(|c| !c.is_default && !c.requires.is_empty() && unconfirmed(c, &facts).is_empty())
+        .collect();
+    match specific.len() {
+        0 => {}
+        1 => return Ok(RuleSelection::Selected(specific[0])),
+        n => {
+            return Err(EngineError::AmbiguousRuleCase {
+                case_seq: case.case_seq,
+                subject: subject.to_string(),
+                candidates: n,
+            })
+        }
+    }
+    let Some(default) = default_rule_case(case, masterdata) else {
+        return Ok(RuleSelection::Unmapped);
+    };
+    let missing = unconfirmed(default, &facts);
+    if !missing.is_empty() {
+        return Ok(RuleSelection::Unconfirmed(
+            default,
+            format!(
+                "rule case {} requires {} and the row does not confirm it",
+                default.case_id,
+                missing.join(", ")
+            ),
+        ));
+    }
+    if default.account.is_some() && default.has_unverifiable_condition() {
+        return Ok(RuleSelection::Unconfirmed(
+            default,
+            format!(
+                "rule case {} has a condition that is not machine-verifiable",
+                default.case_id
+            ),
+        ));
+    }
+    Ok(RuleSelection::Selected(default))
+}
+
+/// The rule case the assessment selected, for line construction.
+fn assessed_rule_case<'a>(
+    assessment: &CaseAssessment,
+    masterdata: &'a Masterdata,
+) -> Option<&'a RuleCase> {
+    assessment
+        .rule_case_id
+        .as_deref()
+        .and_then(|id| masterdata.case_by_id(id))
+}
+
+/// Whether a VAT rule with a validity period covers the row's verified tax
+/// point. `Err` carries the reason the rule cannot be applied.
+fn vat_rule_in_force(rule: &VatRule, tax_point: Option<NaiveDate>) -> Result<(), String> {
+    if !rule.has_validity_period() {
+        return Ok(());
+    }
+    let Some(day) = tax_point else {
+        return Err(format!(
+            "vat rule {} has a validity period and the row carries no verified tax point",
+            rule.id
+        ));
+    };
+    let bound = |text: &Option<String>| {
+        text.as_deref()
+            .and_then(|t| NaiveDate::parse_from_str(t, "%Y-%m-%d").ok())
+    };
+    let before = bound(&rule.valid_from).is_some_and(|from| day < from);
+    let after = bound(&rule.valid_to).is_some_and(|to| day > to);
+    if before || after {
+        return Err(format!(
+            "vat rule {} is not in force on the row's tax point",
+            rule.id
+        ));
+    }
+    Ok(())
+}
+
 /// Outcome of the counter lookup: the single matching row, or the finding
 /// that explains why none is usable.
 type CounterSelection<'a> = Result<&'a CounterRule, Finding>;
@@ -618,7 +816,25 @@ fn select_income_counter_row<'a>(
     entity: &EntityContext,
     masterdata: &'a Masterdata,
 ) -> Result<CounterSelection<'a>, EngineError> {
-    let key = income_counter_key(payment_date);
+    // CONDITIONAL-RULES-01: a payment date says that the income is paid, not
+    // where the money went. In a snapshot that states confirmed facts, no
+    // counter row is selected without a confirmed destination.
+    let destination = match &case.facts {
+        SourceFacts::Income {
+            payment_destination,
+            ..
+        } => payment_destination.as_deref(),
+        SourceFacts::Receipt { .. } => None,
+    };
+    let Some(key) = income_counter_key(payment_date, destination, case.states_confirmed_facts)
+    else {
+        return Ok(Err(finding(
+            FindingCode::UnresolvedCounterAccount,
+            Severity::Blocking,
+            "income is paid and the row carries no confirmed payment destination".to_string(),
+            None,
+        )));
+    };
     select_counter_candidates(
         case,
         "income",
@@ -695,11 +911,39 @@ pub fn assess_cases(
         let mut findings: Vec<Finding> = Vec::new();
         let mut ceiling = DecisionStatus::Automatic;
 
-        // 1. Default rule case: usable ⇔ exists ∧ has an account.
-        let rule = default_rule_case(case, masterdata);
+        // 1. Rule case: usable ⇔ selected ∧ has an account. A case whose
+        //    requirements the row does not confirm is named, and refused.
+        let (rule, refusal) = match select_rule_case(case, masterdata)? {
+            RuleSelection::Selected(r) => (Some(r), None),
+            RuleSelection::Unconfirmed(r, why) => (Some(r), Some(why)),
+            RuleSelection::Unmapped => (None, None),
+        };
         let rule_case_id = rule.map(|r| r.case_id.clone());
         let vat_rule_id = rule.and_then(|r| r.vat_rule.clone());
+        if let Some(why) = &refusal {
+            findings.push(finding(
+                FindingCode::UnmappedCategory,
+                Severity::Blocking,
+                why.clone(),
+                rule.and_then(|r| r.question.clone()),
+            ));
+        }
+        // The user has said the expense is not, or not known to be, wholly
+        // the business's. No rule splits it, so the row is not posted as if
+        // it were. A row that was never asked is left to the rule case:
+        // which cases need the answer is masterdata (`requires`).
+        if let Some(answer) = row_facts(case).get(FACT_BUSINESS_USE) {
+            if answer != BUSINESS_USE_FULL {
+                findings.push(finding(
+                    FindingCode::UnmappedCategory,
+                    Severity::Blocking,
+                    format!("the row's business use is {answer}, and only a full one is posted"),
+                    None,
+                ));
+            }
+        }
         match rule {
+            Some(_) if refusal.is_some() => ceiling = DecisionStatus::Manual,
             Some(r) if r.account.is_some() => {
                 let status = automation(seq, &r.automation)?;
                 if let Some(account) = &r.account {
@@ -1108,7 +1352,7 @@ fn receipt_lines(
         return Ok(Err(Skip::NotImplemented(Exclusion::EntityNotVatRegistered)));
     }
     // §2.3 rule case with account and a VAT rule id.
-    let Some(rule) = default_rule_case(case, masterdata) else {
+    let Some(rule) = assessed_rule_case(assessment, masterdata) else {
         return Ok(Err(Skip::AlreadyManual));
     };
     let Some(expense_account) = rule.account.as_deref() else {
@@ -1127,6 +1371,9 @@ fn receipt_lines(
             detail: format!("vat rule {vat_rule_id:?} does not resolve"),
         });
     };
+    if let Err(why) = vat_rule_in_force(vat_rule, verified_tax_point(case)) {
+        return Ok(Err(Skip::UnresolvedVat(why)));
+    }
     let rate = match single_positive_rate(vat_rule, "ingående") {
         Ok(r) => r,
         Err(skip) => return Ok(Err(skip)),
@@ -1266,7 +1513,7 @@ fn income_lines(
         return Ok(Err(Skip::NotImplemented(Exclusion::EntityNotVatRegistered)));
     }
     // Rule case with an account (a missing one already carries UNMAPPED_CATEGORY).
-    let Some(rule) = default_rule_case(case, masterdata) else {
+    let Some(rule) = assessed_rule_case(assessment, masterdata) else {
         return Ok(Err(Skip::AlreadyManual));
     };
     let Some(income_account) = rule.account.as_deref() else {
@@ -1284,6 +1531,9 @@ fn income_lines(
             detail: format!("vat rule {vat_rule_id:?} does not resolve"),
         });
     };
+    if let Err(why) = vat_rule_in_force(vat_rule, verified_tax_point(case)) {
+        return Ok(Err(Skip::UnresolvedVat(why)));
+    }
     let rate = match single_positive_rate(vat_rule, "utgående") {
         Ok(r) => r,
         Err(skip) => return Ok(Err(skip)),
@@ -1536,6 +1786,7 @@ fn to_persisted(
                 entry_type,
                 area,
                 has_image,
+                business_use: _,
             } => {
                 row.total = Some(*total);
                 row.receipt_vat = Some(*vat);
@@ -1553,6 +1804,7 @@ fn to_persisted(
                 payment_date,
                 income_type,
                 document_count,
+                payment_destination: _,
             } => {
                 row.ex_vat = Some(*ex_vat);
                 row.income_vat = Some(*vat);
