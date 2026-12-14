@@ -999,3 +999,61 @@ fn named_answers_reach_the_decision_through_the_workspace_and_the_run_verifies()
     drop(ws);
     Workspace::open(&db.0).expect("the stored run verifies on open");
 }
+
+// ---------------------------------------------------------------------------
+// Found by the positive synthetic chain 2026-12-15: a row with several reasons
+// for having no usable rule case carried UNMAPPED_CATEGORY more than once, and
+// the workspace then refused the whole stored run as corrupt.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn a_row_with_several_reasons_for_no_rule_carries_the_code_once_and_the_run_is_stored() {
+    for answer in ["partial", "unknown"] {
+        let db = TempDb::new(&format!("one-code-{answer}"));
+        let raw = snapshot_with(V13, &|d| {
+            for row in d["receipts"].as_array_mut().expect("receipts").iter_mut() {
+                // Every receipt: the ones under a case that requires a full use
+                // (two reasons), the ones whose case has no account (two
+                // reasons), and the rest (one reason).
+                row["business_use"] = answer.into();
+            }
+        });
+        let mut ws = Workspace::create(&db.0).expect("create");
+        ws.ingest(&raw).expect("ingest");
+        let masterdata = md_requiring_full_use("bransle.default");
+        let cases = project_cases(&ws).expect("project");
+        let entity = ws.read_entity().expect("entity");
+        let mut two_reasons = 0;
+        for case in cases
+            .iter()
+            .filter(|c| matches!(c.facts, SourceFacts::Receipt { .. }))
+        {
+            let d = decide_one(case, &entity, &masterdata);
+            let codes: Vec<_> = d.findings.iter().map(|f| f.code).collect();
+            let mut unique = codes.clone();
+            unique.sort();
+            unique.dedup();
+            assert_eq!(codes.len(), unique.len(), "{answer}: {d:?}");
+            assert_refused(&d, FindingCode::UnmappedCategory);
+            let f = d
+                .findings
+                .iter()
+                .find(|f| f.code == FindingCode::UnmappedCategory)
+                .expect("finding");
+            assert!(
+                f.message.contains(&format!("business use is {answer}")),
+                "{f:?}"
+            );
+            if f.message.contains("; ") {
+                two_reasons += 1;
+            }
+        }
+        assert!(
+            two_reasons >= 2,
+            "{answer}: both two-reason shapes are in the fixture"
+        );
+        run_engine(&mut ws, &masterdata).expect("run");
+        drop(ws);
+        Workspace::open(&db.0).expect("the stored run verifies on open");
+    }
+}

@@ -943,13 +943,16 @@ pub fn assess_cases(
         };
         let rule_case_id = rule.map(|r| r.case_id.clone());
         let vat_rule_id = rule.and_then(|r| r.vat_rule.clone());
+        // Every reason the row has no usable rule case, gathered into ONE
+        // finding: a case carries a code at most once (the workspace refuses
+        // a stored run that repeats one), and a row can have several reasons
+        // at once, e.g. a "partial" business use under a case that requires
+        // a full one.
+        let mut no_rule: Vec<String> = Vec::new();
+        let mut no_rule_question: Option<String> = None;
         if let Some(why) = &refusal {
-            findings.push(finding(
-                FindingCode::UnmappedCategory,
-                Severity::Blocking,
-                why.clone(),
-                rule.and_then(|r| r.question.clone()),
-            ));
+            no_rule.push(why.clone());
+            no_rule_question = rule.and_then(|r| r.question.clone());
         }
         // The user has said the expense is not, or not known to be, wholly
         // the business's. No rule splits it, so the row is not posted as if
@@ -957,11 +960,8 @@ pub fn assess_cases(
         // which cases need the answer is masterdata (`requires`).
         if let Some(answer) = row_facts(case).get(FACT_BUSINESS_USE) {
             if answer != BUSINESS_USE_FULL {
-                findings.push(finding(
-                    FindingCode::UnmappedCategory,
-                    Severity::Blocking,
-                    format!("the row's business use is {answer}, and only a full one is posted"),
-                    None,
+                no_rule.push(format!(
+                    "the row's business use is {answer}, and only a full one is posted"
                 ));
             }
         }
@@ -988,13 +988,20 @@ pub fn assess_cases(
                         case.source.key_prefix()
                     ),
                 };
-                findings.push(finding(
-                    FindingCode::UnmappedCategory,
-                    Severity::Blocking,
-                    message,
-                    other.and_then(|r| r.question.clone()),
-                ));
+                no_rule.push(message);
+                if no_rule_question.is_none() {
+                    no_rule_question = other.and_then(|r| r.question.clone());
+                }
             }
+        }
+        if !no_rule.is_empty() {
+            ceiling = DecisionStatus::Manual;
+            findings.push(finding(
+                FindingCode::UnmappedCategory,
+                Severity::Blocking,
+                no_rule.join("; "),
+                no_rule_question,
+            ));
         }
 
         // 2. Counter row: receipts by payment_method, income by D-INC key.
