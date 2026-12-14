@@ -45,6 +45,20 @@ the next gated drops (SV-03, SV-04) in SkogsKvitto's `docs/SIE-plan-2026-09.md`.
     cargo run -- inspect-workspace --workspace temp/testgarden.duckdb        # counts + digest + fingerprint, from DuckDB only
     cargo run -- decide --snapshot fixtures/snapshots/testgarden-2026-1.2.json --root fixtures/masterdata/synthetic/generated --workspace temp/decide.duckdb --decisions temp/decisions.json   # M2-DECIDE-01
     cargo run -- version                # M2-DECIDE-02: name, version, build commit, formats — one line of JSON
+    cargo run -- export-ledger-sie --ledger <ledger.json> --root fixtures/masterdata/synthetic/generated --workspace temp/ledger.duckdb --out temp/ledger.SE --manifest temp/ledger.manifest.json --generated-on 2026-12-13   # LEDGER-SIE-01
+
+## A booked ledger as SIE 4E (LEDGER-SIE-01)
+
+`export-ledger-sie` writes a ledger that is already booked (`sieverk-ledger/1`:
+accounts with opening balance, movements and closing balance, and every voucher)
+as a complete SIE 4 file with `#IB`, `#UB`, `#RES` and `#VER`. It is serialisation
+only: no rule is read, nothing is decided or recalculated, and every voucher
+keeps its series, number, day, text and line order. The chart gives account
+names and says, by an account's kind, whether its balance is `#IB`/`#UB` or
+`#RES`. A document that does not hold together is refused whole, and the engine
+reads its own bytes back before it gives them out. The contract is
+`docs/ledger-export-contract.md`. SkogsKvitto does not use the command: its
+pinned engine commit does not have it.
 
 ## Decisions (M2-DECIDE-01)
 
