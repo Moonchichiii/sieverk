@@ -94,8 +94,8 @@ nedgraderingen sker i generatorn, deterministiskt (V14).
 
 ## E. Maskinvillkor, giltighetstid och momsklass (CONDITIONAL-RULES-01, 2026-12-15)
 
-Tillägg till v1.2. Inga befintliga kolumner ändras. Fyra **valfria** kolumner får stå
-sist på två flikar, efter granskningskolumnerna. En arbetsbok utan dem läses som
+Tillägg till v1.2. Inga befintliga kolumner ändras. Sex **valfria** kolumner får stå
+sist på tre flikar, efter granskningskolumnerna. En arbetsbok utan dem läses som
 förut och ger byte-identiska artefakter.
 
 | Flik | Kolumn | Innehåll | Artefakt |
@@ -103,6 +103,11 @@ förut och ger byte-identiska artefakter.
 | Redovisningsfall | `maskinvillkor` | `faktum=värde; faktum=värde` | `cases[].requires` |
 | Momsregler | `giltig_från_datum`, `giltig_till_datum` | `ÅÅÅÅ-MM-DD`, första och sista dag | `rules[].valid_from`, `valid_to` |
 | Momsregler | `momsklass` | fri kod som anger vilken sorts "ingen moms" regeln står för | `rules[].classification` |
+| Tester | `verksamhetsandel`, `betalningsmottagare` | exemplets två svar enligt snapshot 1.3; tomt = aldrig tillfrågad | `examples[].input.business_use`, `payment_destination` |
+
+Ett exempel som väntar sig rader måste självt bekräfta vartenda maskinvillkor i sitt
+fall (V12), annars byggs ingenting. Exempel läses inte av motorn; de är granskarens
+underlag och generatorns kontroll.
 
 **Vad motorn gör.** `villkor` och `kontrollfråga` är text till läsaren. Bara
 `maskinvillkor` kontrolleras.

@@ -109,7 +109,10 @@ class BuildFailure(Exception):
 OPTIONAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "Momsregler": ("giltig_från_datum", "giltig_till_datum", "momsklass"),
     "Redovisningsfall": ("maskinvillkor",),
+    # The two answers of snapshot 1.3, as an example row states them.
+    "Tester": ("verksamhetsandel", "betalningsmottagare"),
 }
+BUSINESS_USE = ("full", "partial", "unknown")
 FACT_NAME = re.compile(r"[a-z][a-z0-9_]*")
 # Income counter keys: unpaid, or where a paid income went (snapshot 1.3,
 # `income_entries[].payment_destination`). `betald` is the former key.
@@ -564,6 +567,25 @@ def validate(
         net = total - vat - rounding
         if net < 0:
             rep.error("V12", f"{where}: total ≠ net + moms + öresutjämning (net negativ)")
+        use, destination = r.get("verksamhetsandel", ""), r.get("betalningsmottagare", "")
+        paid = _bool(r["betald"]) if r["betald"] else None
+        if use and (use not in BUSINESS_USE or r["income_type"]):
+            rep.error("V12", f"{where}: verksamhetsandel är {', '.join(BUSINESS_USE)} eller tom, och bara för kvitton")
+        if destination and (destination not in PAYMENT_DESTINATIONS or not r["income_type"] or not paid):
+            rep.error("V12", f"{where}: betalningsmottagare är en av {', '.join(PAYMENT_DESTINATIONS)} eller tom, och bara för en betald inkomst")
+        # An example that expects a posting must itself confirm every machine
+        # condition of its case: the expected lines are then tied to the facts
+        # that allow them, and a case cannot be shown posting on facts it lacks.
+        if r["förväntade_rader"].strip() and r["case_id"] in cases:
+            stated = {"payment_method": r["payment_method"], "business_use": use, "payment_destination": destination,
+                      "paid": "" if paid is None else ("yes" if paid else "no")}
+            try:
+                required = parse_requirements(cases[r["case_id"]].get("maskinvillkor", ""))
+            except ValueError:
+                required = []  # reported on the case itself (V10)
+            for req in required:
+                if stated.get(req["fact"], "") != req["equals"]:
+                    rep.error("V12", f"{where}: exemplet väntar sig rader men bekräftar inte fallets maskinvillkor {req['fact']}={req['equals']}")
         if r["status"] == "Godkänd":
             approved_examples[r["case_id"]] += 1
     _check_review(rep, "Tester", examples, "exempel_id")
@@ -830,6 +852,8 @@ def emit(sheets: dict[str, list[dict[str, str]]], model: dict[str, Any], taxonom
                     "paid": _bool(r["betald"]) if r["betald"] else None,
                     "bookkeeping_method": r["bokföringsmetod"] or None,
                     "vat_registered": _bool(r["momsregistrerad"]) if r["momsregistrerad"] else None,
+                    **({"business_use": r["verksamhetsandel"]} if r.get("verksamhetsandel") else {}),
+                    **({"payment_destination": r["betalningsmottagare"]} if r.get("betalningsmottagare") else {}),
                 },
                 "expected_status": r["förväntad_status"],
                 "expected_lines": [

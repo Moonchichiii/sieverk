@@ -500,3 +500,40 @@ def test_vat_validity_and_classification_reach_the_vat_file(sheets, taxonomy):
     assert (rules["ing12"]["valid_from"], rules["ing12"]["valid_to"]) == ("2026-04-01", "2027-12-31")
     assert rules["ing_utan_moms"]["classification"] == "undantagen"
     assert not {"valid_from", "valid_to", "classification"} & set(rules["ing25"])
+
+
+def test_an_example_states_the_two_answers_of_snapshot_1_3_and_absent_ones_leave_no_key(sheets, taxonomy):
+    assert {(r["verksamhetsandel"], r["betalningsmottagare"]) for r in sheets["Tester"]} == {("", "")}
+    files, _ = _emitted(sheets, taxonomy)
+    before = next(v for k, v in files.items() if k.startswith("examples"))["examples"]
+    assert all("business_use" not in e["input"] and "payment_destination" not in e["input"] for e in before)
+    s = copy.deepcopy(sheets)
+    find(s["Tester"], exempel_id="ex-bransle-1")["verksamhetsandel"] = "full"
+    files, _ = _emitted(s, taxonomy)
+    after = {e["id"]: e for e in next(v for k, v in files.items() if k.startswith("examples"))["examples"]}
+    assert after["ex-bransle-1"]["input"]["business_use"] == "full"
+    for bad in ("50", "helt", "Full"):
+        s = copy.deepcopy(sheets)
+        find(s["Tester"], exempel_id="ex-bransle-1")["verksamhetsandel"] = bad
+        assert any(e.startswith("V12") and "verksamhetsandel" in e for e in errors(s, taxonomy).errors), bad
+    s = copy.deepcopy(sheets)
+    find(s["Tester"], exempel_id="ex-bransle-1")["betalningsmottagare"] = "company_account"  # a receipt
+    assert any(e.startswith("V12") and "betalningsmottagare" in e for e in errors(s, taxonomy).errors)
+
+
+def test_an_example_that_expects_lines_must_confirm_the_machine_conditions_of_its_case(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    find(s["Redovisningsfall"], case_id="bransle.default")["maskinvillkor"] = "business_use=full"
+    for answer in ("", "partial", "unknown"):  # never asked is not a yes
+        find(s["Tester"], exempel_id="ex-bransle-1")["verksamhetsandel"] = answer
+        found = errors(s, taxonomy).errors
+        assert any(e.startswith("V12") and "business_use=full" in e and "ex-bransle-1" in e for e in found), answer
+    find(s["Tester"], exempel_id="ex-bransle-1")["verksamhetsandel"] = "full"
+    assert not any("ex-bransle-1" in e for e in errors(s, taxonomy).errors)
+    # A condition no example column can state is never confirmed by an example.
+    find(s["Redovisningsfall"], case_id="bransle.default")["maskinvillkor"] = "business_use=full; forestry_of_business=yes"
+    assert any("forestry_of_business=yes" in e for e in errors(s, taxonomy).errors)
+    # An example that expects no posting needs to confirm nothing.
+    row = find(s["Tester"], exempel_id="ex-bransle-1")
+    row["förväntade_rader"], row["verksamhetsandel"] = "", ""
+    assert not any("maskinvillkor" in e and "ex-bransle-1" in e for e in errors(s, taxonomy).errors)
