@@ -1669,6 +1669,9 @@ fn d02_version_states_the_engine_in_one_canonical_line() {
             "commit": commit,
             "decisions_format": "sieverk-decisions/1",
             "fingerprints": { "source": SOURCE_FINGERPRINT, "decision": DECISION_FINGERPRINT },
+            // CONDITIONAL-RULES-01: the schemas this build reads, so that a
+            // consumer sending 1.3 can refuse a build that does not.
+            "snapshot_schemas": ["1.0", "1.1", "1.2", "1.3"],
         })
     );
     assert_eq!(

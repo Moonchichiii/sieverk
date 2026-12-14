@@ -13,7 +13,9 @@ use serde::{Deserialize, Deserializer};
 
 use crate::money::Ore;
 
-const SUPPORTED_SCHEMAS: [&str; 4] = ["1.0", "1.1", "1.2", "1.3"];
+/// Every snapshot schema this build reads. Stated by `sieverk version`, so that a
+/// consumer can refuse to run a build that does not read what it sends.
+pub const SUPPORTED_SCHEMAS: [&str; 4] = ["1.0", "1.1", "1.2", "1.3"];
 /// The schema that carries the two confirmed facts below (CONDITIONAL-RULES-01).
 const SCHEMA_CONFIRMED_FACTS: &str = "1.3";
 /// `receipts[].business_use`: the user's answer to whether the expense is the

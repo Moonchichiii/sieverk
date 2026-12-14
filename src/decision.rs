@@ -118,6 +118,7 @@ pub fn version_bytes() -> Result<Vec<u8>, DecideError> {
             "source": SOURCE_FINGERPRINT,
             "decision": DECISION_FINGERPRINT,
         },
+        "snapshot_schemas": crate::snapshot::SUPPORTED_SCHEMAS,
     }))?;
     bytes.push(b'\n');
     Ok(bytes)

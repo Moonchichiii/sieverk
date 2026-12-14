@@ -345,6 +345,7 @@ is read and nothing is written.
 | `commit` | The commit the build stated, or `null` |
 | `decisions_format` | The format `decide` writes: `"sieverk-decisions/1"` |
 | `fingerprints` | `source` and `decision`: the formula names `decide` uses |
+| `snapshot_schemas` | Every snapshot `schema_version` this build reads. A consumer checks that the version it sends is listed and runs nothing when it is not; a build that states no list reads at most `"1.2"` |
 
 The same `version` and `commit` are in every decision document (`body.engine`) and `commit` is
 on `decide`'s stdout (`engine_commit`).
