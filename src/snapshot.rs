@@ -5,6 +5,7 @@
 //! produces the typed `Snapshot` with `Ore`. That is what lets an error say
 //! `receipts[3].total_amount` without a path-tracking dependency.
 
+use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::fmt;
 
@@ -31,6 +32,17 @@ pub const PAYMENT_DESTINATIONS: [&str; 6] = [
     "other",
     "unknown",
 ];
+
+/// `confirmed_facts`: the names the two answers above and the row's own payment
+/// fields already have. A named answer may not restate one of them.
+pub const RESERVED_FACTS: [&str; 4] = [
+    "payment_method",
+    "paid",
+    "business_use",
+    "payment_destination",
+];
+/// The longest value of a named answer.
+const MAX_FACT_VALUE: usize = 64;
 
 /// Schema 1.2 (SK-SIE-BRIDGE-03): accounting identity + fiscal period.
 const SCHEMA_ACCOUNTING_IDENTITY: &str = "1.2";
@@ -217,6 +229,8 @@ pub struct Receipt {
     pub payment_method: Option<String>,
     /// Schema 1.3 only; `None` = the question was never asked.
     pub business_use: Option<String>,
+    /// Schema 1.3 only: the user's answers to named control questions.
+    pub confirmed_facts: BTreeMap<String, String>,
     pub total_amount: Ore,
     pub vat_amount: Ore,
     pub rounding_amount: Ore,
@@ -251,6 +265,8 @@ pub struct IncomeEntry {
     pub payment_date: Option<String>,
     /// Schema 1.3 only; `None` = unpaid, or the question was never asked.
     pub payment_destination: Option<String>,
+    /// Schema 1.3 only: the user's answers to named control questions.
+    pub confirmed_facts: BTreeMap<String, String>,
     pub document_count: u32,
 }
 
@@ -398,6 +414,8 @@ struct RawReceipt {
     payment_method: Option<String>,
     #[serde(default)]
     business_use: Option<String>,
+    #[serde(default)]
+    confirmed_facts: BTreeMap<String, String>,
     total_amount: String,
     vat_amount: String,
     rounding_amount: String,
@@ -429,6 +447,8 @@ struct RawIncomeEntry {
     payment_date: Option<String>,
     #[serde(default)]
     payment_destination: Option<String>,
+    #[serde(default)]
+    confirmed_facts: BTreeMap<String, String>,
     document_count: u32,
 }
 
@@ -511,6 +531,49 @@ fn confirmed_fact(
     Ok(())
 }
 
+/// Named answers: the user's own answers to control questions, by the name a
+/// rule case's requirement uses. Lower-case names, short plain values, never a
+/// name the row already has a field for, and only in the schema that defines
+/// the field. The engine gives no name a meaning: masterdata requires, the
+/// row confirms, and nothing else is read from it.
+fn confirmed_facts(
+    path: &str,
+    facts: &BTreeMap<String, String>,
+    schema_version: &str,
+) -> Result<(), SnapshotError> {
+    if facts.is_empty() {
+        return Ok(());
+    }
+    if schema_version != SCHEMA_CONFIRMED_FACTS {
+        return Err(err(
+            path,
+            format!("requires schema {SCHEMA_CONFIRMED_FACTS}, snapshot is {schema_version}"),
+        ));
+    }
+    for (name, value) in facts {
+        let mut chars = name.chars();
+        let named = chars.next().is_some_and(|c| c.is_ascii_lowercase())
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_');
+        if !named {
+            return Err(err(path, format!("{name:?} is not a fact name")));
+        }
+        if RESERVED_FACTS.contains(&name.as_str()) {
+            return Err(err(
+                path,
+                format!("{name} is a field of the row, not a named answer"),
+            ));
+        }
+        if value.is_empty()
+            || value.len() > MAX_FACT_VALUE
+            || value.trim() != value
+            || value.chars().any(char::is_control)
+        {
+            return Err(err(path, format!("{name}: not a plain value")));
+        }
+    }
+    Ok(())
+}
+
 fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
     if !SUPPORTED_SCHEMAS.contains(&raw.schema_version.as_str()) {
         return Err(err(
@@ -572,6 +635,11 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             &BUSINESS_USE_VALUES,
             &raw.schema_version,
         )?;
+        confirmed_facts(
+            &at("confirmed_facts"),
+            &r.confirmed_facts,
+            &raw.schema_version,
+        )?;
         receipts.push(Receipt {
             id: r.id,
             source_key: r.source_key,
@@ -585,6 +653,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             category_context: r.category_context,
             payment_method: r.payment_method,
             business_use: r.business_use,
+            confirmed_facts: r.confirmed_facts,
             total_amount,
             vat_amount,
             rounding_amount,
@@ -618,6 +687,11 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             &PAYMENT_DESTINATIONS,
             &raw.schema_version,
         )?;
+        confirmed_facts(
+            &at("confirmed_facts"),
+            &e.confirmed_facts,
+            &raw.schema_version,
+        )?;
         if e.payment_destination.is_some() && e.payment_date.is_none() {
             return Err(err(
                 at("payment_destination"),
@@ -638,6 +712,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             invoice_number: e.invoice_number,
             payment_date: e.payment_date,
             payment_destination: e.payment_destination,
+            confirmed_facts: e.confirmed_facts,
             document_count: e.document_count,
         });
     }

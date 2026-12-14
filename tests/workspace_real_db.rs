@@ -1873,6 +1873,7 @@ fn s13_public_api_round_trip_is_lossless() {
                 // Not a column of the persisted case: the fact stays in the
                 // snapshot row (CONDITIONAL-RULES-01).
                 business_use: _,
+                confirmed_facts: _,
             } => {
                 assert_eq!(
                     (pc.total, pc.receipt_vat, pc.rounding, pc.net),
@@ -1908,6 +1909,7 @@ fn s13_public_api_round_trip_is_lossless() {
                 document_count,
                 // As above; the counter key it selects is persisted.
                 payment_destination: _,
+                confirmed_facts: _,
             } => {
                 assert_eq!(
                     (pc.ex_vat, pc.income_vat, pc.inc_vat, pc.payment_date),

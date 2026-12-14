@@ -221,6 +221,8 @@ pub struct ReceiptRow {
     pub selector_position: i32,
     /// Snapshot 1.3: `full` / `partial` / `unknown`; `None` = never asked.
     pub business_use: Option<String>,
+    /// Snapshot 1.3: the named answers as canonical JSON; `None` = none.
+    pub confirmed_facts: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,6 +243,8 @@ pub struct IncomeRow {
     pub snapshot_position: i32,
     /// Snapshot 1.3: where a paid income was received; `None` = not stated.
     pub payment_destination: Option<String>,
+    /// Snapshot 1.3: the named answers as canonical JSON; `None` = none.
+    pub confirmed_facts: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,7 +325,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     has_image                BOOLEAN NOT NULL,
     confirmed_at             TEXT,
     selector_position        INTEGER NOT NULL,
-    business_use             TEXT
+    business_use             TEXT,
+    confirmed_facts          TEXT
 );
 CREATE TABLE IF NOT EXISTS income_entries (
     id                 BIGINT  PRIMARY KEY,
@@ -338,7 +343,8 @@ CREATE TABLE IF NOT EXISTS income_entries (
     payment_date       DATE,
     document_count     INTEGER NOT NULL,
     snapshot_position  INTEGER NOT NULL,
-    payment_destination TEXT
+    payment_destination TEXT,
+    confirmed_facts    TEXT
 );
 CREATE TABLE IF NOT EXISTS audit_chain (
     seq              INTEGER PRIMARY KEY,
@@ -767,6 +773,8 @@ impl Workspace {
         for (table, column) in [
             ("receipts", "business_use"),
             ("income_entries", "payment_destination"),
+            ("receipts", "confirmed_facts"),
+            ("income_entries", "confirmed_facts"),
         ] {
             if self.column_type(table, column).is_err() {
                 return Err(WorkspaceError::Corrupt(format!(
@@ -1107,7 +1115,7 @@ impl Workspace {
             "SELECT id, source_key, property_id, ordinal_number, vendor, date, category, entry_type, \
              area, requires_business_share, investment_risk, vat_check, sensitive, total_ore, vat_ore, \
              rounding_ore, net_ore, payment_method, note, has_image, confirmed_at, selector_position, \
-             business_use FROM receipts ORDER BY selector_position",
+             business_use, confirmed_facts FROM receipts ORDER BY selector_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ReceiptRow {
@@ -1134,6 +1142,7 @@ impl Workspace {
                 confirmed_at: r.get(20)?,
                 selector_position: r.get(21)?,
                 business_use: r.get(22)?,
+                confirmed_facts: r.get(23)?,
             })
         })?;
         collect(rows)
@@ -1145,7 +1154,8 @@ impl Workspace {
         let mut stmt = self.conn.prepare(
             "SELECT id, source_key, property_id, income_type, date, buyer_name, description, \
              ex_vat_ore, vat_ore, inc_vat_ore, invoice_number, payment_date, document_count, \
-             snapshot_position, payment_destination FROM income_entries ORDER BY snapshot_position",
+             snapshot_position, payment_destination, confirmed_facts FROM income_entries \
+             ORDER BY snapshot_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(IncomeRow {
@@ -1164,6 +1174,7 @@ impl Workspace {
                 document_count: r.get(12)?,
                 snapshot_position: r.get(13)?,
                 payment_destination: r.get(14)?,
+                confirmed_facts: r.get(15)?,
             })
         })?;
         collect(rows)
@@ -1745,6 +1756,7 @@ fn append_snapshot(
                 r.confirmed_at.as_deref(),
                 i as i32,
                 r.business_use.as_deref(),
+                facts_json(&r.confirmed_facts)?.as_deref(),
             ])?;
         }
         app.flush()?;
@@ -1769,6 +1781,7 @@ fn append_snapshot(
                 e.document_count as i32,
                 i as i32,
                 e.payment_destination.as_deref(),
+                facts_json(&e.confirmed_facts)?.as_deref(),
             ])?;
         }
         app.flush()?;
@@ -2198,6 +2211,19 @@ fn corrupt(msg: String) -> WorkspaceError {
 
 fn rank_of(code: &str) -> Option<usize> {
     FINDING_CODE_RANK.iter().position(|c| *c == code)
+}
+
+/// The named answers of a row as the workspace stores them: canonical JSON
+/// (sorted names), or nothing when the row has none.
+fn facts_json(
+    facts: &std::collections::BTreeMap<String, String>,
+) -> Result<Option<String>, WorkspaceError> {
+    if facts.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(facts)
+        .map(Some)
+        .map_err(|e| WorkspaceError::Corrupt(format!("confirmed_facts: {e}")))
 }
 
 /// The snapshot rows a run is checked against, and whether their snapshot

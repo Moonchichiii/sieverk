@@ -787,3 +787,215 @@ fn a_workspace_written_before_the_facts_existed_is_refused() {
     assert!(matches!(err, WorkspaceError::Corrupt(_)), "{err}");
     assert!(err.to_string().contains("older build"), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// Named answers: the row's answers to control questions, by the name a rule
+// case's requirement uses. The engine gives no name a meaning.
+// ---------------------------------------------------------------------------
+
+fn with_named(case: &EngineCase, json: Option<&str>) -> EngineCase {
+    let mut c = case.clone();
+    match &mut c.facts {
+        SourceFacts::Receipt {
+            confirmed_facts, ..
+        }
+        | SourceFacts::Income {
+            confirmed_facts, ..
+        } => *confirmed_facts = json.map(str::to_string),
+    }
+    c
+}
+
+fn md_requiring(case_id: &str, requires: Vec<Requirement>) -> Masterdata {
+    let mut masterdata = md();
+    masterdata
+        .ruleset
+        .cases
+        .iter_mut()
+        .find(|c| c.case_id == case_id)
+        .expect("case")
+        .requires = requires;
+    masterdata
+}
+
+#[test]
+fn a_control_question_is_confirmed_only_by_the_rows_own_named_answer() {
+    let (cases, entity) = load("named-13", V13);
+    let masterdata = md_requiring(
+        "bransle.default",
+        vec![
+            requirement("business_use", "full"),
+            requirement("forestry_of_business", "yes"),
+        ],
+    );
+    let case = subject(&cases, "Bränsle");
+
+    // Never asked, answered no, answered "don't know", another question
+    // answered, a value that only looks alike: no voucher in any of them.
+    for named in [
+        None,
+        Some(r#"{"forestry_of_business":"no"}"#),
+        Some(r#"{"forestry_of_business":"unknown"}"#),
+        Some(r#"{"equipment_for_business_work":"yes"}"#),
+        Some(r#"{"forestry_of_business":"Yes"}"#),
+        Some(r#"{"forestry_of_business":"yes "}"#),
+        Some("not json"),
+        Some(r#"["forestry_of_business","yes"]"#),
+    ] {
+        let d = decide_one(&with_named(case, named), &entity, &masterdata);
+        assert_refused(&d, FindingCode::UnmappedCategory);
+        assert!(
+            d.findings
+                .iter()
+                .any(|f| f.message.contains("forestry_of_business=yes")),
+            "{named:?}: {d:?}"
+        );
+    }
+
+    let yes = with_named(case, Some(r#"{"forestry_of_business":"yes"}"#));
+    let d = decide_one(&yes, &entity, &masterdata);
+    assert_eq!(
+        lines(&d),
+        vec![
+            ("5360", LineRole::Expense, 500_000, 0),
+            ("2640", LineRole::InputVat, 125_000, 0),
+            ("1930", LineRole::Counter, 0, 625_000),
+        ]
+    );
+    // The named answer confirms its own question only: the business use is
+    // still the row's own field.
+    let d = decide_one(
+        &with_business_use(&yes, Some("partial")),
+        &entity,
+        &masterdata,
+    );
+    assert_refused(&d, FindingCode::UnmappedCategory);
+}
+
+#[test]
+fn a_named_answer_never_stands_in_for_a_field_of_the_row() {
+    let (cases, entity) = load("named-reserved", V13);
+    let masterdata = md_requiring("bransle.default", vec![requirement("business_use", "full")]);
+    let case = with_business_use(subject(&cases, "Bränsle"), None);
+    // The row was never asked; a named answer with the field's name is not it.
+    let d = decide_one(
+        &with_named(&case, Some(r#"{"business_use":"full"}"#)),
+        &entity,
+        &masterdata,
+    );
+    assert_refused(&d, FindingCode::UnmappedCategory);
+
+    let paid = cases
+        .iter()
+        .find(|c| {
+            matches!(
+                &c.facts,
+                SourceFacts::Income {
+                    payment_date: Some(_),
+                    ..
+                }
+            )
+        })
+        .expect("paid income");
+    let silent = with_named(
+        &with_destination(paid, None),
+        Some(r#"{"payment_destination":"company_account"}"#),
+    );
+    assert_refused(
+        &decide_one(&silent, &entity, &md()),
+        FindingCode::UnresolvedCounterAccount,
+    );
+}
+
+#[test]
+fn named_answers_are_part_of_schema_1_3_only_and_are_plain_names_and_values() {
+    let ok = snapshot_with(V13, &|d| {
+        d["receipts"][0]["confirmed_facts"] = serde_json::json!({"forestry_of_business": "yes"});
+        d["income_entries"][0]["confirmed_facts"] =
+            serde_json::json!({"amounts_match_statement": "no"});
+    });
+    let parsed = parse_snapshot(&ok).expect("1.3 with named answers parses");
+    assert_eq!(
+        parsed.receipts[0]
+            .confirmed_facts
+            .get("forestry_of_business"),
+        Some(&"yes".to_string())
+    );
+    assert!(parsed.receipts[1].confirmed_facts.is_empty());
+    assert_eq!(parsed.income_entries[0].confirmed_facts.len(), 1);
+
+    let bad: [serde_json::Value; 9] = [
+        serde_json::json!({"Forestry": "yes"}),
+        serde_json::json!({"1st": "yes"}),
+        serde_json::json!({"": "yes"}),
+        serde_json::json!({"forestry of business": "yes"}),
+        serde_json::json!({"business_use": "full"}),
+        serde_json::json!({"payment_destination": "company_account"}),
+        serde_json::json!({"paid": "yes"}),
+        serde_json::json!({"forestry_of_business": ""}),
+        serde_json::json!({"forestry_of_business": " yes"}),
+    ];
+    for facts in bad {
+        for table in ["receipts", "income_entries"] {
+            let raw = snapshot_with(V13, &|d| d[table][0]["confirmed_facts"] = facts.clone());
+            assert!(parse_snapshot(&raw).is_err(), "{table}: {facts}");
+        }
+    }
+    for value in [
+        serde_json::json!("yes"),
+        serde_json::json!(["a"]),
+        serde_json::json!({"a": 1}),
+    ] {
+        let raw = snapshot_with(V13, &|d| {
+            d["receipts"][0]["confirmed_facts"] = value.clone()
+        });
+        assert!(parse_snapshot(&raw).is_err(), "{value}");
+    }
+    // An older snapshot that carries named answers is refused, not read.
+    let older = snapshot_with(V12, &|d| {
+        d["receipts"][0]["confirmed_facts"] = serde_json::json!({"forestry_of_business": "yes"});
+    });
+    assert!(parse_snapshot(&older).is_err());
+    let empty = snapshot_with(V12, &|d| {
+        d["receipts"][0]["confirmed_facts"] = serde_json::json!({})
+    });
+    assert!(parse_snapshot(&empty).is_ok(), "an empty map says nothing");
+}
+
+#[test]
+fn named_answers_reach_the_decision_through_the_workspace_and_the_run_verifies() {
+    let db = TempDb::new("named-run");
+    let raw = snapshot_with(V13, &|d| {
+        let rows = d["receipts"].as_array_mut().expect("receipts");
+        for row in rows.iter_mut() {
+            if row["category"] == "Bränsle" {
+                row["confirmed_facts"] =
+                    serde_json::json!({"forestry_of_business": "yes", "a_second": "no"});
+            }
+        }
+    });
+    let mut ws = Workspace::create(&db.0).expect("create");
+    ws.ingest(&raw).expect("ingest");
+    let stored = ws
+        .read_receipts()
+        .expect("receipts")
+        .into_iter()
+        .find(|r| r.category.as_deref() == Some("Bränsle"))
+        .expect("row");
+    assert_eq!(
+        stored.confirmed_facts.as_deref(),
+        Some(r#"{"a_second":"no","forestry_of_business":"yes"}"#),
+        "sorted names, one spelling"
+    );
+    let masterdata = md_requiring(
+        "bransle.default",
+        vec![requirement("forestry_of_business", "yes")],
+    );
+    let cases = project_cases(&ws).expect("project");
+    let entity = ws.read_entity().expect("entity");
+    let d = decide_one(subject(&cases, "Bränsle"), &entity, &masterdata);
+    assert_eq!(lines(&d).len(), 3, "{d:?}");
+    run_engine(&mut ws, &masterdata).expect("run");
+    drop(ws);
+    Workspace::open(&db.0).expect("the stored run verifies on open");
+}

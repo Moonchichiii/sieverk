@@ -309,8 +309,8 @@ parsers for old versions until confirmed unused.*
 
 ## 10. Amendment log — schema `"1.3"` (confirmed facts, CONDITIONAL-RULES-01)
 
-Schema `"1.3"` is schema `"1.2"` plus two optional row fields. Both are the
-user's own answers in SkogsKvitto; neither is an account, a share or a VAT
+Schema `"1.3"` is schema `"1.2"` plus three optional row fields. All are the
+user's own answers in SkogsKvitto; none is an account, a share or a VAT
 statement. `null` and an absent key mean the same thing: the question was
 never asked. The engine fills in no default for either.
 
@@ -318,6 +318,20 @@ never asked. The engine fills in no default for either.
 |---|---|---|
 | `receipts[].business_use` | `full`, `partial`, `unknown`, `null` | Whether the expense belongs to the business. |
 | `income_entries[].payment_destination` | `company_account`, `member_account`, `forest_account`, `private_account`, `other`, `unknown`, `null` | Where a paid income was received. Requires a `payment_date`. |
+| `receipts[].confirmed_facts`, `income_entries[].confirmed_facts` | An object of name → value, or absent | The user's answers to named control questions. |
+
+**Named answers (`confirmed_facts`).** A name is `[a-z][a-z0-9_]*`; a value is
+1–64 characters without surrounding white space or control characters. The
+four names the row already has a field for (`payment_method`, `paid`,
+`business_use`, `payment_destination`) are refused: a named answer never
+stands in for a field. The object in a snapshot of schema `"1.0"`–`"1.2"` is
+refused unless it is empty. The engine gives no name and no value a meaning.
+Masterdata states a requirement (`requires`), the row confirms it when it
+carries exactly that name with exactly that value, and nothing else is read
+from the object. Which questions exist and how they are worded is the
+consumer's and the masterdata's matter; the engine stores the object as
+canonical JSON in the workspace (`confirmed_facts`, sorted names) and the
+source fingerprint of `decide` covers it as it covers every member of the row.
 
 Rules at the conversion boundary (`src/snapshot.rs`):
 

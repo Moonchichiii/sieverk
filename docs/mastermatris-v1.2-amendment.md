@@ -120,11 +120,15 @@ förut och ger byte-identiska artefakter.
 5. En momsregel vars enda sats är 0 måste ha `momsklass`. Motorn bygger
    fortfarande inga rader för satsen 0.
 
-**Fakta som en rad kan bekräfta i dag** (`engine::row_facts`):
-`payment_method`, `business_use` (snapshot 1.3), `paid` (`yes`/`no`) och
-`payment_destination` (snapshot 1.3). Ett maskinvillkor på något annat faktum
-är tillåtet i arbetsboken men kan inte bekräftas av någon rad, och fallet
-bokförs därför aldrig förrän snapshotkontraktet bär faktumet.
+**Fakta som en rad kan bekräfta** (`engine::row_facts`):
+`payment_method`, `business_use` (snapshot 1.3), `paid` (`yes`/`no`),
+`payment_destination` (snapshot 1.3) och radens namngivna svar
+(`confirmed_facts`, snapshot 1.3). Ett namngivet svar är kundens svar på en
+kontrollfråga, under det namn maskinvillkoret använder, till exempel
+`forestry_of_business=yes`. Motorn ger inget namn någon betydelse: ett
+maskinvillkor på ett faktum som raden inte bär är obekräftat, och fallet
+bokförs då inte. Vilka frågor som finns och hur de lyder bestäms av
+arbetsboken (`kontrollfråga`) och av den som samlar in svaren.
 
 **Motkonton för inkomster.** Nyckeln är `obetald` eller en betalningsmottagare:
 `company_account`, `member_account`, `forest_account`, `private_account`,

@@ -141,7 +141,10 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 area,
                 has_image,
                 business_use,
+                confirmed_facts,
             } => {
+                // Schema 1.1 has no named answers: none appear.
+                assert_eq!(confirmed_facts, &None);
                 assert_eq!(
                     (*total, *vat, *rounding, *net),
                     (r.total, r.vat, r.rounding, r.net)
@@ -179,7 +182,9 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 income_type,
                 document_count,
                 payment_destination,
+                confirmed_facts,
             } => {
+                assert_eq!(confirmed_facts, &None);
                 assert_eq!((*ex_vat, *vat, *inc_vat), (e.ex_vat, e.vat, e.inc_vat));
                 assert_eq!(payment_date, &e.payment_date);
                 assert_eq!(

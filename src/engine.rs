@@ -100,6 +100,8 @@ pub enum SourceFacts {
         has_image: bool,
         /// Snapshot 1.3; `None` = the question was never asked.
         business_use: Option<String>,
+        /// Snapshot 1.3: the named answers, canonical JSON; `None` = none.
+        confirmed_facts: Option<String>,
     },
     Income {
         ex_vat: Ore,
@@ -110,6 +112,8 @@ pub enum SourceFacts {
         document_count: i32,
         /// Snapshot 1.3; `None` = unpaid, or never stated.
         payment_destination: Option<String>,
+        /// Snapshot 1.3: the named answers, canonical JSON; `None` = none.
+        confirmed_facts: Option<String>,
     },
 }
 
@@ -479,6 +483,7 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 area: r.area.clone(),
                 has_image: r.has_image,
                 business_use: r.business_use.clone(),
+                confirmed_facts: r.confirmed_facts.clone(),
             },
             states_confirmed_facts,
         });
@@ -521,6 +526,7 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 income_type: e.income_type.clone(),
                 document_count: e.document_count,
                 payment_destination: e.payment_destination.clone(),
+                confirmed_facts: e.confirmed_facts.clone(),
             },
             states_confirmed_facts,
         });
@@ -626,19 +632,35 @@ pub const BUSINESS_USE_FULL: &str = "full";
 /// carries appear: a receipt's payment method and business use, whether an
 /// income has a payment date, and where a paid income went. A fact the user
 /// was never asked for is absent — nothing is inferred, no default filled in.
-pub fn row_facts(case: &EngineCase) -> BTreeMap<&'static str, String> {
-    let mut facts = BTreeMap::new();
+pub fn row_facts(case: &EngineCase) -> BTreeMap<String, String> {
+    // The named answers first, so that a field of the row always wins over a
+    // name that restates it (the snapshot refuses such a name to begin with).
+    // Text that is not the map the engine itself wrote confirms nothing.
+    let named = match &case.facts {
+        SourceFacts::Receipt {
+            confirmed_facts, ..
+        }
+        | SourceFacts::Income {
+            confirmed_facts, ..
+        } => confirmed_facts,
+    };
+    let mut facts: BTreeMap<String, String> = named
+        .as_deref()
+        .and_then(|text| serde_json::from_str(text).ok())
+        .unwrap_or_default();
     match &case.facts {
         SourceFacts::Receipt {
             payment_method,
             business_use,
             ..
         } => {
+            facts.remove(FACT_PAYMENT_METHOD);
+            facts.remove(FACT_BUSINESS_USE);
             if let Some(method) = payment_method {
-                facts.insert(FACT_PAYMENT_METHOD, method.clone());
+                facts.insert(FACT_PAYMENT_METHOD.to_string(), method.clone());
             }
             if let Some(answer) = business_use {
-                facts.insert(FACT_BUSINESS_USE, answer.clone());
+                facts.insert(FACT_BUSINESS_USE.to_string(), answer.clone());
             }
         }
         SourceFacts::Income {
@@ -646,10 +668,11 @@ pub fn row_facts(case: &EngineCase) -> BTreeMap<&'static str, String> {
             payment_destination,
             ..
         } => {
+            facts.remove(FACT_PAYMENT_DESTINATION);
             let paid = if payment_date.is_some() { "yes" } else { "no" };
-            facts.insert(FACT_PAID, paid.to_string());
+            facts.insert(FACT_PAID.to_string(), paid.to_string());
             if let Some(destination) = payment_destination {
-                facts.insert(FACT_PAYMENT_DESTINATION, destination.clone());
+                facts.insert(FACT_PAYMENT_DESTINATION.to_string(), destination.clone());
             }
         }
     }
@@ -665,7 +688,7 @@ fn verified_tax_point(_case: &EngineCase) -> Option<NaiveDate> {
 
 /// The requirements of `rule` that the row does not confirm, as readable
 /// `fact=value` pairs in the rule's own order.
-fn unconfirmed(rule: &RuleCase, facts: &BTreeMap<&'static str, String>) -> Vec<String> {
+fn unconfirmed(rule: &RuleCase, facts: &BTreeMap<String, String>) -> Vec<String> {
     rule.requires
         .iter()
         .filter(|req| facts.get(req.fact.as_str()) != Some(&req.equals))
@@ -1787,6 +1810,7 @@ fn to_persisted(
                 area,
                 has_image,
                 business_use: _,
+                confirmed_facts: _,
             } => {
                 row.total = Some(*total);
                 row.receipt_vat = Some(*vat);
@@ -1805,6 +1829,7 @@ fn to_persisted(
                 income_type,
                 document_count,
                 payment_destination: _,
+                confirmed_facts: _,
             } => {
                 row.ex_vat = Some(*ex_vat);
                 row.income_vat = Some(*vat);
