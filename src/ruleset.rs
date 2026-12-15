@@ -35,7 +35,25 @@ pub struct VatRule {
     pub manual_review: bool,
     #[serde(default)]
     pub condition: Option<String>,
+    /// First and last day (ISO, inclusive) the rule may be applied. A rule
+    /// that carries either bound is applied only to a row with a verified
+    /// tax point inside it; the row date alone is never taken as that point.
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_to: Option<String>,
+    /// Which VAT classification a rule without tax stands for. Required for
+    /// a rule whose only rate is 0, so that "no VAT" is never one anonymous
+    /// bucket; the value is masterdata, the engine only carries it.
+    #[serde(default)]
+    pub classification: Option<String>,
     pub review: Review,
+}
+
+impl VatRule {
+    pub fn has_validity_period(&self) -> bool {
+        self.valid_from.is_some() || self.valid_to.is_some()
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -71,6 +89,15 @@ pub struct CounterRules {
     pub rows: Vec<CounterRule>,
 }
 
+/// One machine-verifiable precondition of a case: the row must carry the
+/// named fact with exactly this value. The free-text `condition` explains;
+/// this is what the engine checks.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct Requirement {
+    pub fact: String,
+    pub equals: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct AccountingCase {
     pub case_id: String,
@@ -97,7 +124,21 @@ pub struct AccountingCase {
     pub question: Option<String>,
     #[serde(default)]
     pub description: Option<String>,
+    /// Structured preconditions (CONDITIONAL-RULES-01). Empty = none stated.
+    #[serde(default)]
+    pub requires: Vec<Requirement>,
     pub review: Review,
+}
+
+impl AccountingCase {
+    /// A condition an author wrote that no machine can check: the case is
+    /// Conditional by the author's own choice (not the draft downgrade) and
+    /// names no structured requirement. Such a case is never posted.
+    pub fn has_unverifiable_condition(&self) -> bool {
+        self.automation == "Conditional"
+            && !self.downgraded_from_automatic
+            && self.requires.is_empty()
+    }
 }
 
 fn default_counter_rule() -> String {
@@ -180,6 +221,19 @@ pub fn parse_vat_rules(bytes: &[u8]) -> Result<VatRules, MasterdataError> {
             return Err(MasterdataError::new(
                 &path,
                 "deductibility must be full, ingen or manuell",
+            ));
+        }
+        let from = iso_day(&path, "valid_from", &r.valid_from)?;
+        let to = iso_day(&path, "valid_to", &r.valid_to)?;
+        if let (Some(from), Some(to)) = (from, to) {
+            if from > to {
+                return Err(MasterdataError::new(&path, "valid_from is after valid_to"));
+            }
+        }
+        if r.rates.len() == 1 && r.rates[0] == "0" && blank(&r.classification) {
+            return Err(MasterdataError::new(
+                &path,
+                "a rule whose only rate is 0 requires a classification",
             ));
         }
     }
@@ -298,6 +352,21 @@ pub fn parse_ruleset(bytes: &[u8]) -> Result<AccountingRuleset, MasterdataError>
                 "more than one default case for this subject",
             )); // V8
         }
+        let mut facts = HashSet::new();
+        for req in &c.requires {
+            if !is_fact_name(&req.fact) || req.equals.trim().is_empty() {
+                return Err(MasterdataError::new(
+                    &path,
+                    "requires: fact must be a lower-case name and equals must not be empty",
+                ));
+            }
+            if !facts.insert(req.fact.as_str()) {
+                return Err(MasterdataError::new(
+                    &path,
+                    format!("requires: fact {:?} is stated twice", req.fact),
+                ));
+            }
+        }
         // V10 shape.
         match c.automation.as_str() {
             "Automatic" if c.account.is_none() || c.vat_rule.is_none() => {
@@ -319,6 +388,29 @@ pub fn parse_ruleset(bytes: &[u8]) -> Result<AccountingRuleset, MasterdataError>
         }
     }
     Ok(ruleset)
+}
+
+/// `a`–`z`, digits and `_`, starting with a letter.
+fn is_fact_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_lowercase())
+        && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn iso_day(
+    path: &str,
+    field: &str,
+    value: &Option<String>,
+) -> Result<Option<chrono::NaiveDate>, MasterdataError> {
+    match value {
+        None => Ok(None),
+        // chrono reads "2026-4-1" as a date; the contract is ten characters.
+        Some(text) => chrono::NaiveDate::parse_from_str(text, "%Y-%m-%d")
+            .ok()
+            .filter(|_| text.len() == 10)
+            .map(Some)
+            .ok_or_else(|| MasterdataError::new(path, format!("{field} must be YYYY-MM-DD"))),
+    }
 }
 
 fn blank(value: &Option<String>) -> bool {
@@ -395,6 +487,27 @@ pub fn validate_masterdata(md: &Masterdata) -> Result<(), MasterdataError> {
     }
     for r in &md.counter.rows {
         let path = format!("counter/{}/{}", r.source, r.key);
+        if r.source == "income"
+            && r.key != crate::workspace::INCOME_KEY_UNPAID
+            && r.key != crate::workspace::INCOME_KEY_PAID_LEGACY
+            && !crate::snapshot::PAYMENT_DESTINATIONS.contains(&r.key.as_str())
+        {
+            return Err(MasterdataError::new(
+                &path,
+                "income key must be obetald or a payment destination",
+            ));
+        }
+        // Approved masterdata never says what "paid" alone is posted to.
+        if r.source == "income"
+            && r.key == crate::workspace::INCOME_KEY_PAID_LEGACY
+            && r.account.is_some()
+            && md.chart.review_status == REVIEW_APPROVED
+        {
+            return Err(MasterdataError::new(
+                &path,
+                "approved masterdata must name a payment destination, not betald",
+            ));
+        }
         if r.source == "receipt" && !md.ruleset.taxonomy.payment_methods.contains(&r.key) {
             return Err(MasterdataError::new(
                 &path,
@@ -528,6 +641,25 @@ impl Masterdata {
         self.ruleset.cases.iter().find(|c| {
             c.source == "receipt" && c.is_default && c.category.as_deref() == Some(category)
         })
+    }
+
+    /// Every case of one subject, in file order.
+    pub fn cases_for(&self, source: &str, subject: &str) -> Vec<&AccountingCase> {
+        self.ruleset
+            .cases
+            .iter()
+            .filter(|c| {
+                c.source == source
+                    && match source {
+                        "receipt" => c.category.as_deref() == Some(subject),
+                        _ => c.income_type.as_deref() == Some(subject),
+                    }
+            })
+            .collect()
+    }
+
+    pub fn case_by_id(&self, case_id: &str) -> Option<&AccountingCase> {
+        self.ruleset.cases.iter().find(|c| c.case_id == case_id)
     }
 
     pub fn default_case_for_income_type(&self, income_type: &str) -> Option<&AccountingCase> {

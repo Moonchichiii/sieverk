@@ -52,6 +52,24 @@ fn masterdata() -> Masterdata {
     load_masterdata(&repo(SYNTHETIC_ROOT)).expect("synthetic masterdata loads")
 }
 
+/// The synthetic masterdata with the condition of grus_och_material.default
+/// stated as a requirement that the company-paid grus row confirms
+/// (CONDITIONAL-RULES-01): the case is applied again, as it was before
+/// free-text conditions stopped being enough.
+fn masterdata_with_confirmed_grus() -> Masterdata {
+    let mut md = masterdata();
+    md.ruleset
+        .cases
+        .iter_mut()
+        .find(|c| c.case_id == "grus_och_material.default")
+        .expect("case")
+        .requires = vec![sieverk::ruleset::Requirement {
+        fact: "payment_method".to_string(),
+        equals: "company_account".to_string(),
+    }];
+    md
+}
+
 /// Ingest a snapshot fixture into a fresh workspace file and return it open.
 fn workspace_from(db: &TempDb, fixture: &str) -> Workspace {
     let raw = fs::read(repo(fixture)).expect("fixture");
@@ -122,12 +140,18 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 entry_type,
                 area,
                 has_image,
+                business_use,
+                confirmed_facts,
             } => {
+                // Schema 1.1 has no named answers: none appear.
+                assert_eq!(confirmed_facts, &None);
                 assert_eq!(
                     (*total, *vat, *rounding, *net),
                     (r.total, r.vat, r.rounding, r.net)
                 );
                 assert_eq!(payment_method, &r.payment_method);
+                // Schema 1.1 never asked: copied as None, never filled in.
+                assert_eq!((business_use, &r.business_use), (&None, &None));
                 assert_eq!(
                     (entry_type.as_str(), area.as_str(), *has_image),
                     (r.entry_type.as_str(), r.area.as_str(), r.has_image)
@@ -157,9 +181,16 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 payment_date,
                 income_type,
                 document_count,
+                payment_destination,
+                confirmed_facts,
             } => {
+                assert_eq!(confirmed_facts, &None);
                 assert_eq!((*ex_vat, *vat, *inc_vat), (e.ex_vat, e.vat, e.inc_vat));
                 assert_eq!(payment_date, &e.payment_date);
+                assert_eq!(
+                    (payment_destination, &e.payment_destination),
+                    (&None, &None)
+                );
                 assert_eq!(
                     (income_type.as_str(), *document_count),
                     (e.income_type.as_str(), e.document_count)
@@ -246,11 +277,16 @@ fn h3_unmapped_category_counts_per_row_and_per_unique_subject() {
         |a: &sieverk::engine::CaseAssessment| codes(a).contains(&FindingCode::UnmappedCategory);
     let receipt_rows = assessments[..21].iter().filter(|a| unmapped(a)).count();
     let income_rows = assessments[21..].iter().filter(|a| unmapped(a)).count();
+    // CONDITIONAL-RULES-01: 17 became 19. The two Grus och material rows have
+    // a default case with an account, but its condition is free text that
+    // nothing verifies, so the rows are no longer mapped to it.
     assert_eq!(
-        receipt_rows, 17,
-        "16 rows without any default + the Annat / osäkert row"
+        receipt_rows, 19,
+        "16 rows without any default + the Annat / osäkert row + the two grus rows"
     );
-    assert_eq!(income_rows, 3);
+    // 3 became 4: income.efterlikvid.default is Conditional by its author
+    // with a free-text condition. The row was Manual before as well (unpaid).
+    assert_eq!(income_rows, 4);
 
     // Unique-subject view, asserted separately from per-row counts.
     let mut receipt_subjects_unmapped = HashSet::new();
@@ -266,20 +302,23 @@ fn h3_unmapped_category_counts_per_row_and_per_unique_subject() {
             receipt_subjects_mapped.insert(s);
         }
     }
+    // CONDITIONAL-RULES-01: 15 became 16 (Grus och material, see above).
     assert_eq!(
         receipt_subjects_unmapped.len(),
-        15,
-        "14 without default + Annat / osäkert"
+        16,
+        "14 without default + Annat / osäkert + Grus och material"
     );
     assert_eq!(
         receipt_subjects_mapped,
-        ["Bränsle", "Skogsvård", "Grus och material"]
+        ["Bränsle", "Skogsvård"]
             .iter()
             .map(|s| s.to_string())
             .collect::<HashSet<String>>()
     );
-    // The 4 mapped receipt rows: Bränsle (1), Skogsvård (1), Grus och material (2).
-    assert_eq!(21 - receipt_rows, 4);
+    // The 2 mapped receipt rows: Bränsle (1), Skogsvård (1). The two
+    // Grus och material rows were mapped before CONDITIONAL-RULES-01; they
+    // never had lines (rounding, supplier credit).
+    assert_eq!(21 - receipt_rows, 2);
 
     // Annat / osäkert: matched default case WITHOUT account ⇒ rule_case_id Some AND UNMAPPED_CATEGORY AND Manual.
     let annat = cases
@@ -306,17 +345,15 @@ fn h3_unmapped_category_counts_per_row_and_per_unique_subject() {
     assert_eq!(assessments[none].rule_case_id, None);
     assert!(unmapped(&assessments[none]));
 
-    // Income: leveransvirke ×2 + efterlikvid mapped; hunting_lease, avverkningsratt, grot unmapped.
+    // Income: leveransvirke ×2 mapped; hunting_lease, avverkningsratt, grot unmapped — and,
+    // since CONDITIONAL-RULES-01, efterlikvid (its condition is unverified free text).
     let income_mapped: Vec<&str> = cases[21..]
         .iter()
         .zip(&assessments[21..])
         .filter(|(_, a)| !unmapped(a))
         .map(|(c, _)| c.subject.as_deref().expect("type"))
         .collect();
-    assert_eq!(
-        income_mapped,
-        vec!["leveransvirke", "efterlikvid", "leveransvirke"]
-    );
+    assert_eq!(income_mapped, vec!["leveransvirke", "leveransvirke"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1181,8 +1218,10 @@ fn s3_3_grus_rows_stay_fail_closed() {
             "rounding is an explicit exclusion, not a VAT finding"
         );
     }
-    // The supplier_credit row is Manual by its counter finding; the +0.30 row
-    // is Manual by the explicit rounding exclusion (SIE-COMPLETE-01).
+    // The supplier_credit row is Manual by its counter finding. The +0.30 row
+    // was Manual by the explicit rounding exclusion (SIE-COMPLETE-01); since
+    // CONDITIONAL-RULES-01 it stops earlier, because the condition of
+    // grus_och_material.default is free text that nothing verifies.
     let supplier = cases.iter().position(|c| matches!(&c.facts, SourceFacts::Receipt { payment_method: Some(p), .. } if p == "supplier_credit")).expect("row");
     assert_eq!(decisions[supplier].status, DecisionStatus::Manual);
     let plus30 = cases
@@ -1192,13 +1231,21 @@ fn s3_3_grus_rows_stay_fail_closed() {
     assert_eq!(decisions[plus30].status, DecisionStatus::Manual);
     assert_eq!(
         decisions[plus30].exclusion,
-        Some(Exclusion::RoundingNotImplemented)
+        Some(Exclusion::BlockingFindings)
     );
+    assert!(dcodes(&decisions[plus30]).contains(&FindingCode::UnmappedCategory));
     assert!(decisions[plus30].lines.is_empty());
     assert_eq!(
         decisions[supplier].exclusion,
         Some(Exclusion::BlockingFindings)
     );
+    // The historical outcome, under a condition the row confirms: the +0.30
+    // row reaches the rounding exclusion exactly as before.
+    let entity = ws.read_entity().expect("entity");
+    let d = decide_one(&cases[plus30], &entity, &masterdata_with_confirmed_grus()).expect("decide");
+    assert_eq!(d.status, DecisionStatus::Manual);
+    assert_eq!(d.exclusion, Some(Exclusion::RoundingNotImplemented));
+    assert!(d.lines.is_empty());
 }
 
 // §8.1.4 — vat_registered != yes ⇒ Manual, zero lines, no invented branch, no VAT finding
@@ -1963,8 +2010,11 @@ fn c1_testgarden_every_case_is_lines_or_explicit_exclusion() {
         let with_lines = decisions.iter().filter(|d| !d.lines.is_empty()).count();
         let reason = |r| decisions.iter().filter(|d| d.exclusion == Some(r)).count();
         assert_eq!(with_lines, 4, "{name}");
-        assert_eq!(reason(Exclusion::BlockingFindings), 22, "{name}");
-        assert_eq!(reason(Exclusion::RoundingNotImplemented), 1, "{name}");
+        // CONDITIONAL-RULES-01: the +0.30 grus row moved from the rounding
+        // exclusion to a blocking finding (22 + 1, 1 - 1). No row gained or
+        // lost a voucher.
+        assert_eq!(reason(Exclusion::BlockingFindings), 23, "{name}");
+        assert_eq!(reason(Exclusion::RoundingNotImplemented), 0, "{name}");
         assert_eq!(reason(Exclusion::ManualAutomation), 0, "{name}");
         assert_eq!(reason(Exclusion::EntityNotVatRegistered), 0, "{name}");
         assert_eq!(reason(Exclusion::VatBranchNotImplemented), 0, "{name}");

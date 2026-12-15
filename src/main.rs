@@ -3446,10 +3446,13 @@ mod tests {
         }
         let manifest = std::fs::read_to_string(&opts.manifest).expect("manifest file");
         assert!(manifest.contains("\"format\": \"sieverk-completeness/1\""));
+        // CONDITIONAL-RULES-01: the +0.30 grus row is excluded by a blocking
+        // finding (unverified condition) before the rounding exclusion.
         assert!(
-            manifest.contains("\"ROUNDING_NOT_IMPLEMENTED\": 1"),
+            manifest.contains("\"ROUNDING_NOT_IMPLEMENTED\": 0"),
             "{manifest}"
         );
+        assert!(manifest.contains("\"BLOCKING_FINDINGS\": 23"), "{manifest}");
         assert!(text.contains("manifest_sha256="), "{text}");
         // SIE-OUT-01: 23 exclusions ⇒ partial, in stdout and in the manifest.
         assert!(text.contains("coverage=partial\n"), "{text}");

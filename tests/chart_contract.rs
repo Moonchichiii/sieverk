@@ -538,6 +538,15 @@ fn draft_artefact_with_a_v9_warning_row_loads_but_approved_does_not() {
     md.chart.accounts[0].review.reviewed_by = None;
     validate_masterdata(&md).expect("draft tolerates the V9 warning row");
     let mut approved = md.clone();
+    // CONDITIONAL-RULES-01: approved masterdata names a payment destination;
+    // the fixture's historical row income/betald is not allowed there.
+    approved
+        .counter
+        .rows
+        .iter_mut()
+        .find(|r| r.source == "income" && r.key == "betald")
+        .expect("legacy row")
+        .key = "company_account".to_string();
     for status in [
         &mut approved.chart.review_status,
         &mut approved.chart.header.review_status,
