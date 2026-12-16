@@ -659,7 +659,7 @@ fn a_rate_0_rule_never_posts_a_row_that_states_vat() {
     // rule now posts a row WITHOUT VAT (tests/decide.rs). This row states
     // VAT, which contradicts the rule, so it is still never posted — now
     // with the finding that says why. Without a classification the rule
-    // says nothing about which "no VAT" it is, and is not applied at all.
+    // says nothing about which "no VAT" it is: the explicit stop it always had.
     let (cases, entity) = load("vat-zero", V13);
     let mut masterdata = md();
     let rule = masterdata
@@ -685,11 +685,8 @@ fn a_rate_0_rule_never_posts_a_row_that_states_vat() {
         .expect("rule");
     rule.classification = None;
     let d = decide_one(subject(&cases, "Bränsle"), &entity, &masterdata);
-    assert_refused(&d, FindingCode::UnresolvedVat);
-    assert!(d
-        .findings
-        .iter()
-        .any(|f| f.message.contains("no classification")));
+    assert!(d.lines.is_empty());
+    assert_eq!(d.exclusion, Some(Exclusion::VatBranchNotImplemented));
 }
 
 #[test]

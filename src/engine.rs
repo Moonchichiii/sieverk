@@ -1335,10 +1335,9 @@ fn vat_branch(rule: &VatRule, direction: &str) -> Result<VatBranch, Skip> {
         {
             Ok(VatBranch::NoVat)
         } else {
-            Err(Skip::UnresolvedVat(format!(
-                "vat rule {} has rate 0 and no classification",
-                rule.id
-            )))
+            // Unclassified: which "no VAT" it is, is not stated. The loader
+            // refuses such a rule; the engine keeps the explicit stop.
+            Err(Skip::NotImplemented(Exclusion::VatBranchNotImplemented))
         };
     }
     // Partial or no deduction at a positive rate is not implemented.

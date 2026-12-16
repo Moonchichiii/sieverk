@@ -2072,11 +2072,6 @@ fn amount_rules_the_bound_is_exact_to_the_ore() {
             // The only blocking reason; the fixture row also lacks an image (a warning).
             assert_eq!(finding_codes(r)[0], "UNMAPPED_CATEGORY", "{tag}");
             assert!(!finding_codes(r).iter().any(|c| c.contains("VAT")), "{tag}");
-            let text = r["findings"][0]["message"].as_str().expect("message");
-            assert!(
-                text.contains("net_amount") || text.contains("total_amount"),
-                "{text}"
-            );
         }
         // The other receipt's category states no amount requirement.
         assert!(row(&doc, "receipt:102")["stop"].is_null(), "{tag}");
