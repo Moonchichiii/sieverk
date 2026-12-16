@@ -1830,3 +1830,372 @@ fn d02_a_refused_run_removes_its_own_work_files_and_nothing_else() {
         "the snapshot is as it was"
     );
 }
+
+// ---------------------------------------------------------------------------
+// ZERO-VAT-01 and AMOUNT-RULES-01 — through `decide` and `export-sie`
+// ---------------------------------------------------------------------------
+
+/// A copy of the synthetic root where `bransle.default` is posted under a
+/// rate-0 rule. The rule, its classification and the choice of case are TEST
+/// ONLY — not an accounting decision and not in any tracked masterdata.
+fn zero_vat_root(sb: &Sandbox, name: &str) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let mut zero = rules
+            .iter()
+            .find(|r| r["id"] == "ing25")
+            .expect("ing25")
+            .clone();
+        zero["id"] = "ing0".into();
+        zero["rates"] = json!(["0"]);
+        zero["classification"] = "test_undantagen".into();
+        zero["deductibility"] = "ingen".into();
+        rules.push(zero);
+    });
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        case_mut(v, "bransle.default")["vat_rule"] = "ing0".into();
+    });
+    root
+}
+
+fn case_mut<'a>(ruleset: &'a mut Value, case_id: &str) -> &'a mut Value {
+    ruleset["cases"]
+        .as_array_mut()
+        .expect("cases")
+        .iter_mut()
+        .find(|c| c["case_id"] == case_id)
+        .unwrap_or_else(|| panic!("case {case_id}"))
+}
+
+fn finding_codes(row: &Value) -> Vec<String> {
+    row["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| f["code"].as_str().expect("code").to_string())
+        .collect()
+}
+
+// A receipt without VAT under a classified rate-0 rule gets two lines: the
+// expense and the counter account, equal to the öre. No VAT line exists.
+// The same receipt reaches the SI file as a balanced two-row voucher.
+#[test]
+fn zero_vat_a_receipt_without_vat_is_posted_without_a_vat_line() {
+    let sb = Sandbox::new("zero-vat");
+    let root = zero_vat_root(&sb, "md-zero");
+    let exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", "1000.00");
+    let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+
+    let doc = decide_with(&sb, "posted", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    let found = lines(r);
+    assert_eq!(found.len(), 2, "{r}");
+    assert_eq!(found[0]["role"], "expense");
+    assert_eq!(found[0]["debit"], "1000.00");
+    assert_eq!(found[0]["amount_source"], "net_amount");
+    assert_eq!(found[1]["role"], "counter");
+    assert_eq!(found[1]["credit"], "1000.00");
+    assert!(found.iter().all(|l| l["role"] != "input_vat"));
+    assert_eq!(r["decision"]["debit_total"], r["decision"]["credit_total"]);
+    assert_eq!(signed_lines(r).iter().map(|l| l.1).sum::<i64>(), 0);
+    // The receipt under the 25 % rule is untouched by the new branch.
+    assert_eq!(lines(row(&doc, "receipt:102")).len(), 3);
+
+    let e = export_with(&sb, "posted", &raw, &root);
+    assert!(e.success, "{}", e.stderr);
+    let vouchers = vouchers_by_number(&e.si.expect("SI file"));
+    let two_rows: Vec<_> = vouchers.values().filter(|v| v.2.len() == 2).collect();
+    assert_eq!(two_rows.len(), 1, "{vouchers:?}");
+    let amounts: Vec<i64> = two_rows[0].2.iter().map(|l| l.1).collect();
+    assert_eq!(amounts, vec![100_000, -100_000]);
+    for v in vouchers.values() {
+        assert_eq!(v.2.iter().map(|l| l.1).sum::<i64>(), 0, "{v:?}");
+    }
+}
+
+// A row that states VAT contradicts a rule that carries none: it stops with
+// VAT_MISMATCH and is never posted as if the VAT were not there.
+#[test]
+fn zero_vat_a_receipt_that_states_vat_is_never_posted_under_a_rate_0_rule() {
+    let sb = Sandbox::new("zero-vat-mismatch");
+    let root = zero_vat_root(&sb, "md-zero");
+    let doc = decide_with(&sb, "vat", &mini(|_| {}), &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+}
+
+// A rate-0 rule in the wrong direction stays the explicit not-implemented
+// stop, and one that needs manual review stays UNRESOLVED_VAT.
+#[test]
+fn zero_vat_the_other_gates_of_a_vat_rule_still_hold() {
+    let sb = Sandbox::new("zero-vat-gates");
+    let exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", "1000.00");
+    let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+
+    let root = zero_vat_root(&sb, "md-direction");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["direction"] = "utgående".into();
+        zero["vat_account"] = "2610".into();
+    });
+    let doc = decide_with(&sb, "direction", &raw, &root).ok().doc();
+    assert_eq!(
+        row(&doc, "receipt:101")["stop"]["code"],
+        "VAT_BRANCH_NOT_IMPLEMENTED"
+    );
+
+    let root = zero_vat_root(&sb, "md-review");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["manual_review"] = true.into();
+    });
+    let doc = decide_with(&sb, "review", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"UNRESOLVED_VAT".to_string()),
+        "{r}"
+    );
+}
+
+// Öre rounding on a receipt without VAT: three lines, balanced to the öre on
+// either sign. Account 4470 as rounding account is TEST ONLY.
+#[test]
+fn zero_vat_rounding_balances_to_the_ore_without_a_vat_line() {
+    let sb = Sandbox::new("zero-vat-rounding");
+    let root = zero_vat_root(&sb, "md-zero-rounding");
+    edit_json(&masterdata_file(&root, "counter-accounts-"), |v| {
+        v["rounding_account"] = "4470".into();
+    });
+    for (tag, rounding, total, side) in [
+        ("pos", "0.49", "1000.49", "debit"),
+        ("neg", "-0.01", "999.99", "credit"),
+    ] {
+        let mut exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", total);
+        exempt["rounding_amount"] = rounding.into();
+        let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+        let doc = decide_with(&sb, tag, &raw, &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        let found = lines(r);
+        assert_eq!(found.len(), 3, "{tag}: {r}");
+        assert_eq!(found[1]["credit"], total, "{tag}: the counter line");
+        assert_eq!(found[2]["role"], "rounding", "{tag}");
+        assert_eq!(found[2][side], rounding.trim_start_matches('-'), "{tag}");
+        assert_eq!(
+            signed_lines(r).iter().map(|l| l.1).sum::<i64>(),
+            0,
+            "{tag}: balanced"
+        );
+        let e = export_with(&sb, tag, &raw, &root);
+        assert!(e.success, "{tag}: {}", e.stderr);
+        for v in vouchers_by_number(&e.si.expect("SI file")).values() {
+            assert_eq!(v.2.iter().map(|l| l.1).sum::<i64>(), 0, "{tag}: {v:?}");
+        }
+    }
+}
+
+fn amount_root(sb: &Sandbox, name: &str, requires: Value) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        case_mut(v, "bransle.default")["requires"] = requires;
+    });
+    root
+}
+
+// The bound itself: `below` excludes it, `at_least` includes it, one öre on
+// either side decides. Receipt 101 has a net amount of exactly 800.00. The
+// bounds are TEST ONLY — no amount limit is an accounting decision here.
+#[test]
+fn amount_rules_the_bound_is_exact_to_the_ore() {
+    let sb = Sandbox::new("amount-bound");
+    for (tag, requires, posted) in [
+        (
+            "below-at",
+            json!([{"fact": "net_amount", "below": "800.00"}]),
+            false,
+        ),
+        (
+            "below-over",
+            json!([{"fact": "net_amount", "below": "800.01"}]),
+            true,
+        ),
+        (
+            "least-at",
+            json!([{"fact": "net_amount", "at_least": "800.00"}]),
+            true,
+        ),
+        (
+            "least-over",
+            json!([{"fact": "net_amount", "at_least": "800.01"}]),
+            false,
+        ),
+        (
+            "range-in",
+            json!([{"fact": "net_amount", "at_least": "800.00", "below": "800.01"}]),
+            true,
+        ),
+        (
+            "range-out",
+            json!([{"fact": "net_amount", "at_least": "799.99", "below": "800.00"}]),
+            false,
+        ),
+        // The amount paid is another amount than the net one: 1000.00 here.
+        (
+            "total-at",
+            json!([{"fact": "total_amount", "below": "1000.00"}]),
+            false,
+        ),
+        (
+            "total-over",
+            json!([{"fact": "total_amount", "below": "1000.01"}]),
+            true,
+        ),
+    ] {
+        let root = amount_root(&sb, &format!("md-{tag}"), requires);
+        let doc = decide_with(&sb, tag, &mini(|_| {}), &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            assert_eq!(lines(r).len(), 3, "{tag}");
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS", "{tag}");
+            // The only blocking reason; the fixture row also lacks an image (a warning).
+            assert_eq!(finding_codes(r)[0], "UNMAPPED_CATEGORY", "{tag}");
+            assert!(!finding_codes(r).iter().any(|c| c.contains("VAT")), "{tag}");
+            let text = r["findings"][0]["message"].as_str().expect("message");
+            assert!(
+                text.contains("net_amount") || text.contains("total_amount"),
+                "{text}"
+            );
+        }
+        // The other receipt's category states no amount requirement.
+        assert!(row(&doc, "receipt:102")["stop"].is_null(), "{tag}");
+    }
+}
+
+// An amount alone never says that a purchase stands by itself. A case for a
+// purchase under a bound that also requires the customer's own answer is
+// chosen only with both; without the answer the default case decides, and a
+// default without an account stops the row with its question.
+#[test]
+fn amount_rules_a_bound_and_an_answer_select_a_case_only_together() {
+    let sb = Sandbox::new("amount-case");
+    let root = sb.masterdata_copy("md-two-cases");
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        let mut small = case_mut(v, "bransle.default").clone();
+        small["case_id"] = "bransle.test_small".into();
+        small["is_default"] = false.into();
+        small["account"] = "5410".into();
+        small["requires"] = json!([
+            {"fact": "net_amount", "below": "1000.00"},
+            {"fact": "test_stands_alone", "equals": "yes"}
+        ]);
+        let default = case_mut(v, "bransle.default");
+        default["automation"] = "Manual".into();
+        default["account"] = Value::Null;
+        default["vat_rule"] = Value::Null;
+        default["question"] = "TEST: hör köpet ihop med ett större?".into();
+        v["cases"].as_array_mut().expect("cases").push(small);
+    });
+    let with_answer = |answer: Option<&str>, net: &str, vat: &str, total: &str| {
+        let mut r = receipt(101, "Bränsle", "2026-03-14", net, vat, total);
+        if let Some(a) = answer {
+            r["confirmed_facts"] = json!({"test_stands_alone": a});
+        }
+        mini(|v| {
+            v["schema_version"] = "1.3".into();
+            v["receipts"] = json!([r, r2()]);
+        })
+    };
+
+    let raw = with_answer(Some("yes"), "800.00", "200.00", "1000.00");
+    let doc = decide_with(&sb, "both", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    assert_eq!(lines(r)[0]["account"], "5410");
+    assert_eq!(lines(r)[0]["rule_id"], "bransle.test_small");
+
+    for (tag, raw) in [
+        (
+            "no-answer",
+            with_answer(None, "800.00", "200.00", "1000.00"),
+        ),
+        (
+            "other-answer",
+            with_answer(Some("no"), "800.00", "200.00", "1000.00"),
+        ),
+        (
+            "at-bound",
+            with_answer(Some("yes"), "1000.00", "250.00", "1250.00"),
+        ),
+    ] {
+        let doc = decide_with(&sb, tag, &raw, &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        assert!(r["decision"].is_null(), "{tag}: {r}");
+        assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS", "{tag}");
+        // The only blocking reason; the fixture row also lacks an image (a warning).
+        assert_eq!(finding_codes(r)[0], "UNMAPPED_CATEGORY", "{tag}");
+        assert!(!finding_codes(r).iter().any(|c| c.contains("VAT")), "{tag}");
+    }
+}
+
+// A bound is read as written or not at all, and an amount is never an answer.
+#[test]
+fn amount_rules_malformed_requirements_and_answers_are_refused() {
+    let sb = Sandbox::new("amount-refused");
+    for (tag, requires) in [
+        (
+            "equals",
+            json!([{"fact": "net_amount", "equals": "800.00"}]),
+        ),
+        (
+            "not-amount",
+            json!([{"fact": "business_use", "below": "800.00"}]),
+        ),
+        (
+            "mixed",
+            json!([{"fact": "net_amount", "equals": "x", "below": "800.00"}]),
+        ),
+        (
+            "no-decimals",
+            json!([{"fact": "net_amount", "below": "800"}]),
+        ),
+        (
+            "one-decimal",
+            json!([{"fact": "net_amount", "below": "800.0"}]),
+        ),
+        (
+            "signed",
+            json!([{"fact": "net_amount", "below": "-800.00"}]),
+        ),
+        ("plus", json!([{"fact": "net_amount", "below": "+800.00"}])),
+        (
+            "spaces",
+            json!([{"fact": "net_amount", "below": " 800.00"}]),
+        ),
+        (
+            "empty-range",
+            json!([{"fact": "net_amount", "at_least": "800.00", "below": "800.00"}]),
+        ),
+    ] {
+        let root = amount_root(&sb, &format!("md-{tag}"), requires);
+        decide_with(&sb, tag, &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+    }
+    let mut named = r1();
+    named["confirmed_facts"] = json!({"net_amount": "1.00"});
+    let raw = mini(|v| {
+        v["schema_version"] = "1.3".into();
+        v["receipts"] = json!([named, r2()]);
+    });
+    decide(&sb, "named-amount", &raw).refused("SNAPSHOT_REJECTED");
+}

@@ -120,25 +120,68 @@ PAYMENT_DESTINATIONS = ("company_account", "member_account", "forest_account", "
 INCOME_KEYS = ("obetald", "betald", *PAYMENT_DESTINATIONS)
 
 
-def parse_requirements(cell: str) -> list[dict[str, str]]:
-    """``faktum=värde; faktum=värde`` → the case's structured requirements.
+# AMOUNT-RULES-01: the row's own amounts take bounds, never a value.
+AMOUNT_FACTS = ("net_amount", "total_amount")
+AMOUNT_BOUND = re.compile(r"\d+\.\d{2}")
+_BOUND_KEYS = {">=": "at_least", "<": "below"}
+_REQUIREMENT = re.compile(r"([^<>=\s]*)\s*(>=|<|=)\s*(.*)", re.S)
 
+
+def parse_requirements(cell: str) -> list[dict[str, str]]:
+    """``faktum=värde; belopp>=gräns; belopp<gräns`` → structured requirements.
+
+    An amount fact takes ``>=`` (the bound included) and ``<`` (the bound
+    excluded), each at most once, as kronor with exactly two decimals.
     Raises ValueError with a readable reason; nothing is guessed or repaired.
     """
     out: list[dict[str, str]] = []
-    seen: set[str] = set()
+    by_fact: dict[str, dict[str, str]] = {}
     for part in (p.strip() for p in cell.split(";")):
         if not part:
             continue
-        fact, sep, value = part.partition("=")
-        fact, value = fact.strip(), value.strip()
-        if not sep or not FACT_NAME.fullmatch(fact) or not value:
-            raise ValueError(f"ogiltigt maskinvillkor {part!r} (skrivs faktum=värde)")
-        if fact in seen:
-            raise ValueError(f"faktum {fact!r} anges två gånger")
-        seen.add(fact)
-        out.append({"fact": fact, "equals": value})
+        m = _REQUIREMENT.fullmatch(part)
+        fact, op, value = (m.group(1), m.group(2), m.group(3).strip()) if m else ("", "", "")
+        if not m or not FACT_NAME.fullmatch(fact) or not value:
+            raise ValueError(f"ogiltigt maskinvillkor {part!r} (skrivs faktum=värde, belopp>=gräns eller belopp<gräns)")
+        if op == "=":
+            if fact in AMOUNT_FACTS:
+                raise ValueError(f"{fact!r} är ett belopp och anges med >= eller <, inte =")
+            if fact in by_fact:
+                raise ValueError(f"faktum {fact!r} anges två gånger")
+            by_fact[fact] = {"fact": fact, "equals": value}
+            out.append(by_fact[fact])
+            continue
+        if fact not in AMOUNT_FACTS:
+            raise ValueError(f"{fact!r} är inte ett belopp ({', '.join(AMOUNT_FACTS)}) och anges med =")
+        if not AMOUNT_BOUND.fullmatch(value):
+            raise ValueError(f"gränsen {value!r} skrivs i kronor med exakt två decimaler, utan tecken")
+        key = _BOUND_KEYS[op]
+        req = by_fact.get(fact)
+        if req is None:
+            req = by_fact[fact] = {"fact": fact}
+            out.append(req)
+        if key in req:
+            raise ValueError(f"{fact}{op} anges två gånger")
+        req[key] = value
+        if "at_least" in req and "below" in req and Decimal(req["at_least"]) >= Decimal(req["below"]):
+            raise ValueError(f"{fact}: den undre gränsen måste vara lägre än den övre")
     return out
+
+
+def describe_requirement(req: dict[str, str]) -> str:
+    if "equals" in req:
+        return f"{req['fact']}={req['equals']}"
+    parts = [f"{req['fact']}{op}{req[key]}" for op, key in _BOUND_KEYS.items() if key in req]
+    return " och ".join(parts)
+
+
+def amount_confirms(req: dict[str, str], amount: Decimal) -> bool:
+    """The engine's own reading: a positive amount inside the bounds."""
+    return (
+        amount > 0
+        and ("at_least" not in req or amount >= Decimal(req["at_least"]))
+        and ("below" not in req or amount < Decimal(req["below"]))
+    )
 
 
 def _iso_day(text: str) -> bool:
@@ -583,9 +626,14 @@ def validate(
                 required = parse_requirements(cases[r["case_id"]].get("maskinvillkor", ""))
             except ValueError:
                 required = []  # reported on the case itself (V10)
+            amounts = {} if r["income_type"] else {"net_amount": net, "total_amount": total}
             for req in required:
-                if stated.get(req["fact"], "") != req["equals"]:
-                    rep.error("V12", f"{where}: exemplet väntar sig rader men bekräftar inte fallets maskinvillkor {req['fact']}={req['equals']}")
+                if "equals" in req:
+                    confirmed = stated.get(req["fact"], "") == req["equals"]
+                else:
+                    confirmed = req["fact"] in amounts and amount_confirms(req, amounts[req["fact"]])
+                if not confirmed:
+                    rep.error("V12", f"{where}: exemplet väntar sig rader men bekräftar inte fallets maskinvillkor {describe_requirement(req)}")
         if r["status"] == "Godkänd":
             approved_examples[r["case_id"]] += 1
     _check_review(rep, "Tester", examples, "exempel_id")

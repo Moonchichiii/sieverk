@@ -161,6 +161,7 @@ fn requirement(fact: &str, equals: &str) -> Requirement {
     Requirement {
         fact: fact.to_string(),
         equals: equals.to_string(),
+        ..Requirement::default()
     }
 }
 
@@ -653,9 +654,12 @@ fn vat_rule_validity_and_classification_are_validated_at_load() {
 }
 
 #[test]
-fn a_rate_0_rule_still_posts_nothing() {
-    // Classified or not, the rate-0 branch has no line construction: the
-    // receipt is Manual with the explicit not-implemented reason.
+fn a_rate_0_rule_never_posts_a_row_that_states_vat() {
+    // ZERO-VAT-01 replaced "a rate-0 rule posts nothing": a classified rate-0
+    // rule now posts a row WITHOUT VAT (tests/decide.rs). This row states
+    // VAT, which contradicts the rule, so it is still never posted — now
+    // with the finding that says why. Without a classification the rule
+    // says nothing about which "no VAT" it is, and is not applied at all.
     let (cases, entity) = load("vat-zero", V13);
     let mut masterdata = md();
     let rule = masterdata
@@ -667,8 +671,25 @@ fn a_rate_0_rule_still_posts_nothing() {
     rule.rates = vec!["0".to_string()];
     rule.classification = Some("undantagen".to_string());
     let d = decide_one(subject(&cases, "Bränsle"), &entity, &masterdata);
-    assert!(d.lines.is_empty());
-    assert_eq!(d.exclusion, Some(Exclusion::VatBranchNotImplemented));
+    assert_refused(&d, FindingCode::VatMismatch);
+    assert!(d
+        .findings
+        .iter()
+        .any(|f| f.message.contains("carries no VAT")));
+
+    let rule = masterdata
+        .vat
+        .rules
+        .iter_mut()
+        .find(|r| r.id == "ing25")
+        .expect("rule");
+    rule.classification = None;
+    let d = decide_one(subject(&cases, "Bränsle"), &entity, &masterdata);
+    assert_refused(&d, FindingCode::UnresolvedVat);
+    assert!(d
+        .findings
+        .iter()
+        .any(|f| f.message.contains("no classification")));
 }
 
 #[test]

@@ -66,6 +66,7 @@ fn masterdata_with_confirmed_grus() -> Masterdata {
         .requires = vec![sieverk::ruleset::Requirement {
         fact: "payment_method".to_string(),
         equals: "company_account".to_string(),
+        ..Default::default()
     }];
     md
 }

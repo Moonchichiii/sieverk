@@ -269,7 +269,7 @@ export manifest uses; the sixth exists only here.
 | `BLOCKING_FINDINGS` | At least one blocking finding; `findings` says which |
 | `MANUAL_AUTOMATION` | The rule case or the counter row is `Manual` in the masterdata |
 | `ENTITY_NOT_VAT_REGISTERED` | `vat_registered` is not `yes`; rule E2 is not decided |
-| `VAT_BRANCH_NOT_IMPLEMENTED` | A VAT rule outside full deduction at one rate of 25, 12 or 6 per cent in the right direction |
+| `VAT_BRANCH_NOT_IMPLEMENTED` | A VAT rule in the wrong direction, or one without full deduction at a rate of 25, 12 or 6 per cent. A rule whose only rate is 0 and that states its classification is implemented from ZERO-VAT-01 on (a later engine than the one pinned in SkogsKvitto on 2026-12-16): the decision then has no `input_vat`/`output_vat` line |
 | `ROUNDING_NOT_IMPLEMENTED` | Öre rounding on the row and no rounding account in the masterdata |
 | `BOOKING_DATE_OUTSIDE_FISCAL_PERIOD` | The row would have lines, but its booking day is outside the snapshot's fiscal period (under the cash method: an income paid in another year). A year-end receivable is not implemented and not guessed. |
 

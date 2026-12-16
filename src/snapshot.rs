@@ -35,11 +35,14 @@ pub const PAYMENT_DESTINATIONS: [&str; 6] = [
 
 /// `confirmed_facts`: the names the two answers above and the row's own payment
 /// fields already have. A named answer may not restate one of them.
-pub const RESERVED_FACTS: [&str; 4] = [
+pub const RESERVED_FACTS: [&str; 6] = [
     "payment_method",
     "paid",
     "business_use",
     "payment_destination",
+    // AMOUNT-RULES-01: the row's own amounts are measured, never answered.
+    "net_amount",
+    "total_amount",
 ];
 /// The longest value of a named answer.
 const MAX_FACT_VALUE: usize = 64;

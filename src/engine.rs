@@ -50,7 +50,9 @@ use std::fmt;
 use chrono::NaiveDate;
 
 use crate::money::Ore;
-use crate::ruleset::{AccountingCase as RuleCase, CounterRule, Masterdata, VatRule};
+use crate::ruleset::{
+    amount_bound, AccountingCase as RuleCase, CounterRule, Masterdata, Requirement, VatRule,
+};
 use crate::workspace::{
     income_counter_key, EngineState, EntityContext, PersistedCase, PersistedFinding, PersistedLine,
     RunMeta, RunProvenance, Workspace, WorkspaceError, WORKSPACE_SCHEMA,
@@ -623,6 +625,7 @@ pub const FACT_PAYMENT_METHOD: &str = "payment_method";
 pub const FACT_PAID: &str = "paid";
 pub const FACT_BUSINESS_USE: &str = "business_use";
 pub const FACT_PAYMENT_DESTINATION: &str = "payment_destination";
+pub use crate::ruleset::{FACT_NET_AMOUNT, FACT_TOTAL_AMOUNT};
 /// The value of `business_use` that says the whole expense is the business's.
 /// The fact decides whether a row may be posted at all; it is never a VAT
 /// deduction share, and no split is ever computed from it.
@@ -686,13 +689,46 @@ fn verified_tax_point(_case: &EngineCase) -> Option<NaiveDate> {
     None
 }
 
+/// AMOUNT-RULES-01: the amount of the row an amount requirement is measured
+/// against. Read from the row itself, never from an answer: a receipt's net
+/// and total. No other row carries an amount a requirement may name.
+fn row_amount(case: &EngineCase, fact: &str) -> Option<Ore> {
+    match (&case.facts, fact) {
+        (SourceFacts::Receipt { net, .. }, FACT_NET_AMOUNT) => Some(*net),
+        (SourceFacts::Receipt { total, .. }, FACT_TOTAL_AMOUNT) => Some(*total),
+        _ => None,
+    }
+}
+
+/// Whether the row confirms one requirement. An amount requirement holds
+/// for a positive amount inside its bounds: `at_least` includes the bound,
+/// `below` excludes it, compared in whole öre with no rounding. A bound that
+/// does not parse confirms nothing.
+fn confirms(req: &Requirement, case: &EngineCase, facts: &BTreeMap<String, String>) -> bool {
+    if !req.is_amount() {
+        return facts.get(req.fact.as_str()) == Some(&req.equals);
+    }
+    let Some(amount) = row_amount(case, &req.fact).filter(|a| a.0 > 0) else {
+        return false;
+    };
+    let holds = |bound: &Option<String>, test: &dyn Fn(i64) -> bool| match bound {
+        None => true,
+        Some(text) => amount_bound(text).is_some_and(|b| test(b.0)),
+    };
+    holds(&req.at_least, &|b| amount.0 >= b) && holds(&req.below, &|b| amount.0 < b)
+}
+
 /// The requirements of `rule` that the row does not confirm, as readable
-/// `fact=value` pairs in the rule's own order.
-fn unconfirmed(rule: &RuleCase, facts: &BTreeMap<String, String>) -> Vec<String> {
+/// `fact=value` (or `fact<bound`, `fact>=bound`) in the rule's own order.
+fn unconfirmed(
+    rule: &RuleCase,
+    case: &EngineCase,
+    facts: &BTreeMap<String, String>,
+) -> Vec<String> {
     rule.requires
         .iter()
-        .filter(|req| facts.get(req.fact.as_str()) != Some(&req.equals))
-        .map(|req| format!("{}={}", req.fact, req.equals))
+        .filter(|req| !confirms(req, case, facts))
+        .map(Requirement::describe)
         .collect()
 }
 
@@ -722,7 +758,9 @@ fn select_rule_case<'a>(
     let specific: Vec<&RuleCase> = masterdata
         .cases_for(case.source.key_prefix(), subject)
         .into_iter()
-        .filter(|c| !c.is_default && !c.requires.is_empty() && unconfirmed(c, &facts).is_empty())
+        .filter(|c| {
+            !c.is_default && !c.requires.is_empty() && unconfirmed(c, case, &facts).is_empty()
+        })
         .collect();
     match specific.len() {
         0 => {}
@@ -738,7 +776,7 @@ fn select_rule_case<'a>(
     let Some(default) = default_rule_case(case, masterdata) else {
         return Ok(RuleSelection::Unmapped);
     };
-    let missing = unconfirmed(default, &facts);
+    let missing = unconfirmed(default, case, &facts);
     if !missing.is_empty() {
         return Ok(RuleSelection::Unconfirmed(
             default,
@@ -1249,9 +1287,20 @@ fn expected_vat_ore(case_seq: i32, net: Ore, rate: i64) -> Result<i64, EngineErr
     Ok(rounded / 100)
 }
 
-/// The single positive rate of a rule usable for this sub-slice, or a Skip.
+/// How a usable VAT rule is posted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum VatBranch {
+    /// Full deduction (or charge) at one positive rate: the source VAT is
+    /// checked against Formula B and posted on the rule's VAT account.
+    Rate(i64),
+    /// A rule whose only rate is 0 and that states its classification: the
+    /// row carries no VAT and gets no VAT line.
+    NoVat,
+}
+
+/// The branch of a rule usable for line construction, or a Skip.
 /// `direction` is `ingående` for receipts and `utgående` for income.
-fn single_positive_rate(rule: &VatRule, direction: &str) -> Result<i64, Skip> {
+fn vat_branch(rule: &VatRule, direction: &str) -> Result<VatBranch, Skip> {
     if rule.manual_review {
         return Err(Skip::UnresolvedVat(format!(
             "vat rule {} requires manual review",
@@ -1272,14 +1321,34 @@ fn single_positive_rate(rule: &VatRule, direction: &str) -> Result<i64, Skip> {
         )));
     }
     // Known but out-of-scope branches (§2.4): Manual, zero lines, no finding.
-    if rule.deductibility != "full" || rule.direction != direction {
+    if rule.direction != direction {
+        return Err(Skip::NotImplemented(Exclusion::VatBranchNotImplemented));
+    }
+    // ZERO-VAT-01: a rate-0 rule has no VAT to deduct or charge, so its
+    // deductibility is not read. Which kind of "no VAT" it stands for is
+    // masterdata; a rule that does not say is never posted.
+    if rule.rates[0] == "0" {
+        return if rule
+            .classification
+            .as_deref()
+            .is_some_and(|c| !c.trim().is_empty())
+        {
+            Ok(VatBranch::NoVat)
+        } else {
+            Err(Skip::UnresolvedVat(format!(
+                "vat rule {} has rate 0 and no classification",
+                rule.id
+            )))
+        };
+    }
+    // Partial or no deduction at a positive rate is not implemented.
+    if rule.deductibility != "full" {
         return Err(Skip::NotImplemented(Exclusion::VatBranchNotImplemented));
     }
     match rule.rates[0].as_str() {
-        "25" => Ok(25),
-        "12" => Ok(12),
-        "6" => Ok(6),
-        // "0" (validated set) — not a positive-VAT branch.
+        "25" => Ok(VatBranch::Rate(25)),
+        "12" => Ok(VatBranch::Rate(12)),
+        "6" => Ok(VatBranch::Rate(6)),
         _ => Err(Skip::NotImplemented(Exclusion::VatBranchNotImplemented)),
     }
 }
@@ -1404,8 +1473,8 @@ fn receipt_lines(
     if let Err(why) = vat_rule_in_force(vat_rule, verified_tax_point(case)) {
         return Ok(Err(Skip::UnresolvedVat(why)));
     }
-    let rate = match single_positive_rate(vat_rule, "ingående") {
-        Ok(r) => r,
+    let branch = match vat_branch(vat_rule, "ingående") {
+        Ok(b) => b,
         Err(skip) => return Ok(Err(skip)),
     };
     // §2.5 counter row with an account (the locked Slice-1 selection).
@@ -1434,33 +1503,50 @@ fn receipt_lines(
             "receipt amounts are not positive; credit notes are not implemented".to_string(),
         )));
     }
-    let expected = expected_vat_ore(seq, *net, rate)?;
-    if vat.0 == 0 {
-        return Ok(Err(if expected > 0 {
-            Skip::VatMismatch(format!(
-                "source vat 0 but expected {expected} öre at {rate} %"
-            ))
-        } else {
-            Skip::UnresolvedVat(
-                "expected vat is zero at this net amount; a zero input-VAT line is not representable"
-                    .to_string(),
-            )
-        }));
-    }
-    if vat.0 != expected {
-        return Ok(Err(Skip::VatMismatch(format!(
-            "source vat {} does not equal expected {expected} öre at {rate} %",
-            vat.0
-        ))));
+    match branch {
+        VatBranch::Rate(rate) => {
+            let expected = expected_vat_ore(seq, *net, rate)?;
+            if vat.0 == 0 {
+                return Ok(Err(if expected > 0 {
+                    Skip::VatMismatch(format!(
+                        "source vat 0 but expected {expected} öre at {rate} %"
+                    ))
+                } else {
+                    Skip::UnresolvedVat(
+                        "expected vat is zero at this net amount; a zero input-VAT line is not representable"
+                            .to_string(),
+                    )
+                }));
+            }
+            if vat.0 != expected {
+                return Ok(Err(Skip::VatMismatch(format!(
+                    "source vat {} does not equal expected {expected} öre at {rate} %",
+                    vat.0
+                ))));
+            }
+        }
+        // ZERO-VAT-01: the rule says the purchase carries no VAT. A row that
+        // states VAT contradicts it and is never posted as if it did not.
+        VatBranch::NoVat if vat.0 != 0 => {
+            return Ok(Err(Skip::VatMismatch(format!(
+                "source vat {} but vat rule {} carries no VAT",
+                vat.0, vat_rule.id
+            ))));
+        }
+        VatBranch::NoVat => {}
     }
     // §2.7 proposal guard as a real proposal (effective non-Manual status).
     let status = assessment.status_ceiling;
-    for account in [
-        expense_account,
-        vat_rule.vat_account.as_str(),
-        counter_account.as_str(),
-    ] {
-        proposal_guard(seq, account, status, entity, masterdata)?;
+    proposal_guard(seq, expense_account, status, entity, masterdata)?;
+    proposal_guard(seq, counter_account.as_str(), status, entity, masterdata)?;
+    if branch != VatBranch::NoVat {
+        proposal_guard(
+            seq,
+            vat_rule.vat_account.as_str(),
+            status,
+            entity,
+            masterdata,
+        )?;
     }
     if let Some(account) = rounding_account {
         proposal_guard(seq, account, status, entity, masterdata)?;
@@ -1476,31 +1562,36 @@ fn receipt_lines(
             ),
         });
     }
-    let mut lines = vec![
-        ProposedLine {
+    let mut lines = vec![ProposedLine {
+        line_no: 0,
+        account: expense_account.to_string(),
+        role: LineRole::Expense,
+        debit: *net,
+        credit: Ore(0),
+    }];
+    // No VAT line without VAT: a line with two zero sides is not a line.
+    if branch != VatBranch::NoVat {
+        lines.push(ProposedLine {
             line_no: 0,
-            account: expense_account.to_string(),
-            role: LineRole::Expense,
-            debit: *net,
-            credit: Ore(0),
-        },
-        ProposedLine {
-            line_no: 1,
             account: vat_rule.vat_account.clone(),
             role: LineRole::InputVat,
             debit: *vat,
             credit: Ore(0),
-        },
-        ProposedLine {
-            line_no: 2,
-            account: counter_account,
-            role: LineRole::Counter,
-            debit: Ore(0),
-            credit: *total,
-        },
-    ];
+        });
+    }
+    lines.push(ProposedLine {
+        line_no: 0,
+        account: counter_account,
+        role: LineRole::Counter,
+        debit: Ore(0),
+        credit: *total,
+    });
     if let Some(account) = rounding_account {
         lines.push(e3_rounding_line(seq, account, *rounding)?);
+    }
+    // Dense numbering in construction order, with or without a VAT line.
+    for (i, line) in lines.iter_mut().enumerate() {
+        line.line_no = i as i32;
     }
     Ok(Ok(lines))
 }
@@ -1564,8 +1655,8 @@ fn income_lines(
     if let Err(why) = vat_rule_in_force(vat_rule, verified_tax_point(case)) {
         return Ok(Err(Skip::UnresolvedVat(why)));
     }
-    let rate = match single_positive_rate(vat_rule, "utgående") {
-        Ok(r) => r,
+    let branch = match vat_branch(vat_rule, "utgående") {
+        Ok(b) => b,
         Err(skip) => return Ok(Err(skip)),
     };
     // Counter row with an account (a missing account already carries a finding).
@@ -1584,32 +1675,47 @@ fn income_lines(
         )));
     }
     // Formula B on the income (ex VAT), L-ZERO-VAT as for receipts.
-    let expected = expected_vat_ore(seq, *ex_vat, rate)?;
-    if vat.0 == 0 {
-        return Ok(Err(if expected > 0 {
-            Skip::VatMismatch(format!(
-                "source vat 0 but expected {expected} öre at {rate} %"
-            ))
-        } else {
-            Skip::UnresolvedVat(
-                "expected vat is zero at this amount; a zero output-VAT line is not representable"
-                    .to_string(),
-            )
-        }));
-    }
-    if vat.0 != expected {
-        return Ok(Err(Skip::VatMismatch(format!(
-            "source vat {} does not equal expected {expected} öre at {rate} %",
-            vat.0
-        ))));
+    match branch {
+        VatBranch::Rate(rate) => {
+            let expected = expected_vat_ore(seq, *ex_vat, rate)?;
+            if vat.0 == 0 {
+                return Ok(Err(if expected > 0 {
+                    Skip::VatMismatch(format!(
+                        "source vat 0 but expected {expected} öre at {rate} %"
+                    ))
+                } else {
+                    Skip::UnresolvedVat(
+                        "expected vat is zero at this amount; a zero output-VAT line is not representable"
+                            .to_string(),
+                    )
+                }));
+            }
+            if vat.0 != expected {
+                return Ok(Err(Skip::VatMismatch(format!(
+                    "source vat {} does not equal expected {expected} öre at {rate} %",
+                    vat.0
+                ))));
+            }
+        }
+        VatBranch::NoVat if vat.0 != 0 => {
+            return Ok(Err(Skip::VatMismatch(format!(
+                "source vat {} but vat rule {} carries no VAT",
+                vat.0, vat_rule.id
+            ))));
+        }
+        VatBranch::NoVat => {}
     }
     let status = assessment.status_ceiling;
-    for account in [
-        counter_account.as_str(),
-        income_account,
-        vat_rule.vat_account.as_str(),
-    ] {
-        proposal_guard(seq, account, status, entity, masterdata)?;
+    proposal_guard(seq, counter_account.as_str(), status, entity, masterdata)?;
+    proposal_guard(seq, income_account, status, entity, masterdata)?;
+    if branch != VatBranch::NoVat {
+        proposal_guard(
+            seq,
+            vat_rule.vat_account.as_str(),
+            status,
+            entity,
+            masterdata,
+        )?;
     }
     let sum = ex_vat
         .0
@@ -1627,7 +1733,7 @@ fn income_lines(
             ),
         });
     }
-    Ok(Ok(vec![
+    let mut lines = vec![
         ProposedLine {
             line_no: 0,
             account: counter_account,
@@ -1642,14 +1748,17 @@ fn income_lines(
             debit: Ore(0),
             credit: *ex_vat,
         },
-        ProposedLine {
+    ];
+    if branch != VatBranch::NoVat {
+        lines.push(ProposedLine {
             line_no: 2,
             account: vat_rule.vat_account.clone(),
             role: LineRole::OutputVat,
             debit: Ore(0),
             credit: *vat,
-        },
-    ]))
+        });
+    }
+    Ok(Ok(lines))
 }
 
 /// Slice 3 decision step over the structural assessment. Receipts and

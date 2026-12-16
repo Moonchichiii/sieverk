@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -417,6 +418,43 @@ def test_requirements_are_parsed_in_order_and_refused_when_malformed():
     for bad in ("business_use", "=full", "business_use=", "Business=full", "a=1;a=2", "fuel use=machine"):
         with pytest.raises(ValueError):
             parse_requirements(bad)
+
+
+def test_amount_requirements_take_bounds_and_nothing_else():
+    assert parse_requirements("net_amount<29600.00") == [{"fact": "net_amount", "below": "29600.00"}]
+    assert parse_requirements("net_amount >= 100.00; business_use=full; net_amount < 200.00") == [
+        {"fact": "net_amount", "at_least": "100.00", "below": "200.00"},
+        {"fact": "business_use", "equals": "full"},
+    ]
+    for bad in (
+        "net_amount=100.00",  # an amount is never matched as text
+        "business_use<100.00",  # not an amount of the row
+        "net_amount<100",  # exactly two decimals
+        "net_amount<100.0",
+        "net_amount<-100.00",
+        "net_amount<1e3",
+        "net_amount<100.00; net_amount<200.00",  # the same bound twice
+        "net_amount>=200.00; net_amount<200.00",  # an empty range
+        "net_amount>100.00",  # no such operator
+        "net_amount<=100.00",
+    ):
+        with pytest.raises(ValueError):
+            parse_requirements(bad)
+
+
+def test_an_example_must_itself_be_inside_its_cases_amount_bounds(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    case = next(r for r in s["Redovisningsfall"] if any(t["case_id"] == r["case_id"] and t["förväntade_rader"].strip() and not t["income_type"] for t in s["Tester"]))
+    example = next(t for t in s["Tester"] if t["case_id"] == case["case_id"] and t["förväntade_rader"].strip())
+    net = Decimal(example["total"]) - Decimal(example["moms"] or "0") - Decimal(example["öresutjämning"] or "0")
+    case["maskinvillkor"] = f"net_amount<{net:.2f}"  # the bound itself is outside
+    rep = Report(mode="draft")
+    validate(copy.deepcopy(s), taxonomy, rep)
+    assert any(e.startswith("V12") and "net_amount<" in e for e in rep.errors), rep.errors
+    case["maskinvillkor"] = f"net_amount<{net + Decimal('0.01'):.2f}"
+    rep = Report(mode="draft")
+    validate(copy.deepcopy(s), taxonomy, rep)
+    assert not any("maskinvillkor" in e for e in rep.errors), rep.errors
 
 
 def test_requirements_reach_the_ruleset_and_absent_ones_leave_no_key(sheets, taxonomy):

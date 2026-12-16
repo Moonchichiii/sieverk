@@ -1185,6 +1185,7 @@ fn run_testgarden_with_confirmed_grus(db: &TempDb) -> (Workspace, sieverk::engin
         .requires = vec![sieverk::ruleset::Requirement {
         fact: "payment_method".to_string(),
         equals: "company_account".to_string(),
+        ..Default::default()
     }];
     let mut ws = ingest_testgarden(db);
     let ev = run_engine(&mut ws, &md).expect("run_engine");
