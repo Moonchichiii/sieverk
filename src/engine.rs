@@ -1336,7 +1336,8 @@ fn vat_amount_accepted(
 /// VAT-PARTS-01: are the parts of a receipt's VAT, as its document states
 /// them, each allowed by masterdata and each exact?
 ///
-/// A part at the rule case's own rate is checked against `main_rule`. A part
+/// A part at the rule case's own rate is checked against `main_rule`; under a
+/// classified rate-0 rule that is a part without VAT, and no other part. A part
 /// at another rate needs exactly one rule among the case's `vat_part_rules`
 /// with that single rate, usable and in force, the same way the case's own
 /// rule is; none or several is a stop, never a choice. Every part with VAT is
@@ -1353,15 +1354,22 @@ fn vat_parts_accepted(
     tax_point: Option<NaiveDate>,
     masterdata: &Masterdata,
 ) -> Result<Result<(), Skip>, EngineError> {
-    let VatBranch::Rate(main_rate) = main_branch else {
-        return Ok(Err(Skip::VatMismatch(format!(
-            "vat rule {} carries no VAT but the receipt states vat parts",
-            main_rule.id
-        ))));
+    // The case's own rate. A classified rate-0 rule is a rate of zero: a part
+    // without VAT under it is the same statement as the receipt without parts
+    // and is posted the same way. Such a rule has no VAT line, so a part that
+    // carries VAT contradicts it exactly as a row stating VAT does.
+    let main_rate = match main_branch {
+        VatBranch::Rate(rate) => rate.to_string(),
+        VatBranch::NoVat => "0".to_string(),
     };
     for part in parts {
-        let part_rule = if part.rate == main_rate.to_string() {
+        let part_rule = if part.rate == main_rate {
             main_rule
+        } else if main_branch == VatBranch::NoVat {
+            return Ok(Err(Skip::VatMismatch(format!(
+                "vat rule {} carries no VAT but the receipt states a part at {} %",
+                main_rule.id, part.rate
+            ))));
         } else {
             let mut candidates = rule_case
                 .vat_part_rules
@@ -1376,10 +1384,12 @@ fn vat_parts_accepted(
                         rule_case.case_id, part.rate
                     ))))
                 }
-                (Some(_), Some(_)) => return Ok(Err(Skip::UnresolvedVat(format!(
+                (Some(_), Some(_)) => {
+                    return Ok(Err(Skip::UnresolvedVat(format!(
                     "rule case {} names several vat rules for a part at {} %; refusing to choose",
                     rule_case.case_id, part.rate
-                )))),
+                ))))
+                }
             }
         };
         if let Err(why) = vat_rule_in_force(part_rule, tax_point) {

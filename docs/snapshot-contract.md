@@ -436,6 +436,10 @@ Rules:
   another rate than the rule case's own VAT rule needs exactly one rule with
   that single rate among the case's `vat_part_rules`. Without it the row stops
   with `UNRESOLVED_VAT`.
+- A rule case whose own VAT rule is a classified rate-0 rule has a rate of
+  zero: a single part without VAT under it is posted exactly as the same
+  receipt without `vat_parts`. A part that carries VAT stops the row with
+  `VAT_MISMATCH`, whatever the case names.
 - Each part with VAT must be one of the exact amounts its rule allows (rate ×
   base to the öre, and the forms the rule names). A part one öre off stops the
   row with `VAT_MISMATCH`. There is no tolerance.

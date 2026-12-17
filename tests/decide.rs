@@ -2802,3 +2802,63 @@ fn vat_parts_masterdata_that_names_an_unknown_or_repeated_part_rule_is_refused()
         decide_with(&sb, tag, &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
     }
 }
+
+// A classified rate-0 rule is the case's own rate of zero. A receipt without
+// VAT is the same statement with and without an explicit part, and is posted
+// the same way: two lines, no VAT line. A part that carries VAT contradicts
+// the rule exactly as a row stating VAT does, whatever masterdata names.
+#[test]
+fn vat_parts_a_zero_rate_case_treats_a_stated_part_without_vat_as_the_receipt_without_parts() {
+    let sb = Sandbox::new("vat-parts-zero-main");
+    let root = zero_vat_root(&sb, "md-zero-main");
+    let exempt = |parts: Value| {
+        mini(|v| {
+            v["schema_version"] = "1.5".into();
+            let mut r = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", "1000.00");
+            r["vat_parts"] = parts;
+            v["receipts"] = json!([r, r2()]);
+        })
+    };
+    let without = decide_with(&sb, "without", &exempt(Value::Null), &root)
+        .ok()
+        .doc();
+    let with = decide_with(
+        &sb,
+        "with",
+        &exempt(json!([{"rate": "0", "base": "1000.00", "vat": "0.00"}])),
+        &root,
+    )
+    .ok()
+    .doc();
+    for doc in [&without, &with] {
+        let r = row(doc, "receipt:101");
+        assert!(r["stop"].is_null(), "{r}");
+        let amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+        assert_eq!(amounts, vec![100_000, -100_000], "{r}");
+        assert!(lines(r).iter().all(|l| l["role"] != "input_vat"));
+    }
+    let accounts = |doc: &Value| -> Vec<String> {
+        signed_lines(row(doc, "receipt:101"))
+            .into_iter()
+            .map(|l| l.0)
+            .collect()
+    };
+    assert_eq!(accounts(&without), accounts(&with));
+
+    // A part with VAT under the rate-0 rule is never posted, also when
+    // masterdata names a rule for its rate on the case.
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        case_mut(v, "bransle.default")["vat_part_rules"] = json!(["ing25", "ing12"]);
+    });
+    let mixed = mini(|v| {
+        v["schema_version"] = "1.5".into();
+        let mut r = receipt(101, "Bränsle", "2026-03-14", "808.60", "200.00", "1008.60");
+        r["vat_parts"] = json!([
+            {"rate": "25", "base": "800.00", "vat": "200.00"},
+            {"rate": "0", "base": "8.60", "vat": "0.00"}
+        ]);
+        v["receipts"] = json!([r, r2()]);
+    });
+    let doc = decide_with(&sb, "mixed", &mixed, &root).ok().doc();
+    assert!(stopped_on(row(&doc, "receipt:101"), "VAT_MISMATCH"));
+}
