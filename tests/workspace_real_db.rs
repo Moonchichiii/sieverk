@@ -1185,6 +1185,7 @@ fn run_testgarden_with_confirmed_grus(db: &TempDb) -> (Workspace, sieverk::engin
         .requires = vec![sieverk::ruleset::Requirement {
         fact: "payment_method".to_string(),
         equals: "company_account".to_string(),
+        ..Default::default()
     }];
     let mut ws = ingest_testgarden(db);
     let ev = run_engine(&mut ws, &md).expect("run_engine");
@@ -1874,6 +1875,7 @@ fn s13_public_api_round_trip_is_lossless() {
                 // snapshot row (CONDITIONAL-RULES-01).
                 business_use: _,
                 confirmed_facts: _,
+                payment_date: _,
             } => {
                 assert_eq!(
                     (pc.total, pc.receipt_vat, pc.rounding, pc.net),

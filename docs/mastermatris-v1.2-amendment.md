@@ -100,7 +100,7 @@ förut och ger byte-identiska artefakter.
 
 | Flik | Kolumn | Innehåll | Artefakt |
 |---|---|---|---|
-| Redovisningsfall | `maskinvillkor` | `faktum=värde; faktum=värde` | `cases[].requires` |
+| Redovisningsfall | `maskinvillkor` | `faktum=värde; faktum=värde`, och för radens belopp `belopp>=gräns; belopp<gräns` (se F) | `cases[].requires` |
 | Momsregler | `giltig_från_datum`, `giltig_till_datum` | `ÅÅÅÅ-MM-DD`, första och sista dag | `rules[].valid_from`, `valid_to` |
 | Momsregler | `momsklass` | fri kod som anger vilken sorts "ingen moms" regeln står för | `rules[].classification` |
 | Tester | `verksamhetsandel`, `betalningsmottagare` | exemplets två svar enligt snapshot 1.3; tomt = aldrig tillfrågad | `examples[].input.business_use`, `payment_destination` |
@@ -122,8 +122,8 @@ underlag och generatorns kontroll.
    villkor har ingen kontrollerat.
 4. En momsregel med giltighetstid tillämpas bara på en rad med verifierad
    beskattningstidpunkt inom tiden. Underlagets datum räknas inte som en sådan.
-5. En momsregel vars enda sats är 0 måste ha `momsklass`. Motorn bygger
-   fortfarande inga rader för satsen 0.
+5. En momsregel vars enda sats är 0 måste ha `momsklass`. *(ERSATT 2026-12-16:
+   här stod "Motorn bygger fortfarande inga rader för satsen 0". Se G.)*
 
 **Fakta som en rad kan bekräfta** (`engine::row_facts`):
 `payment_method`, `business_use` (snapshot 1.3), `paid` (`yes`/`no`),
@@ -154,3 +154,82 @@ ett Conditional-fall med konto men utan maskinvillkor, och ett icke-default-fall
 utan maskinvillkor, ger varning. V7: datumformat och ordning på giltighetstiden;
 `momsklass` krävs för en regel med enbart satsen 0. V3: inkomstnyckeln `betald`
 med konto är varning i utkast och fel i godkänt läge.
+
+## F. Beloppsvillkor (AMOUNT-RULES-01, 2026-12-16)
+
+Tillägg till E. Ett maskinvillkor kan gälla ett av radens egna belopp i stället
+för ett svar. Två belopp finns, bara för kvitton:
+
+| Faktum | Belopp |
+|---|---|
+| `net_amount` | kvittots belopp utan moms och utan öresutjämning |
+| `total_amount` | kvittots betalda belopp |
+
+| I arbetsboken | I artefakten | Betydelse |
+|---|---|---|
+| `net_amount>=1000.00` | `{"fact": "net_amount", "at_least": "1000.00"}` | beloppet är gränsen eller högre |
+| `net_amount<1000.00` | `{"fact": "net_amount", "below": "1000.00"}` | beloppet är lägre än gränsen |
+| båda på samma belopp | ett villkor med båda nycklarna | ett intervall; den undre gränsen måste vara lägre än den övre |
+
+Gränsen skrivs i kronor med exakt två decimaler, utan tecken. Jämförelsen görs i
+hela ören utan avrundning: ett öre under en `<`-gräns uppfyller den, gränsen
+själv gör det inte. Ett belopp som är noll eller negativt uppfyller inget
+beloppsvillkor. Ett belopp anges aldrig med `=`, och `>=` och `<` gäller aldrig
+ett annat faktum; generatorn och motorn vägrar båda. Ett belopp kan inte heller
+vara ett namngivet svar: en snapshot som bär `net_amount` eller `total_amount`
+bland `confirmed_facts` avvisas.
+
+**Gränsen är masterdata.** Motorn innehåller inget belopp. Vilken gräns som
+gäller, för vilken kategori och vilket år, står i arbetsboken och följer därmed
+regelverkets version. Ett nytt år med en ny gräns är en ny version.
+
+**Ett belopp säger inte att ett köp står för sig självt.** Om flera köp hör ihop
+kan motorn inte se. Ett fall som förutsätter att köpet inte är en del av en
+större anskaffning anger därför både beloppsvillkoret och ett namngivet svar,
+till exempel `net_amount<…; <frågans namn>=yes`. Utan svaret väljs fallet inte,
+och defaultfallet avgör. Frågans namn och lydelse bestäms i arbetsboken.
+
+Ett exempel som väntar sig rader måste självt ligga inom fallets gränser (V12).
+
+## G. Rader utan moms (ZERO-VAT-01, 2026-12-16)
+
+En momsregel vars enda sats är 0, som anger `momsklass` och som har fallets
+riktning (`ingående` för kvitton, `utgående` för inkomster) bokförs så här:
+
+| Källa | Rader |
+|---|---|
+| Kvitto med moms exakt 0 | kostnad debet netto · motkonto kredit totalt (· öresutjämning) |
+| Inkomst med moms exakt 0 | motkonto debet inkl. moms · intäkt kredit exkl. moms |
+
+Ingen rad skrivs på regelns momskonto. Regelns `avdragsrätt` läses inte för
+satsen 0: det finns ingen moms att dra av. `manuell_granskning`, giltighetstid
+och riktning gäller som för andra regler.
+
+En rad som anger moms under en sådan regel motsäger regeln och bokförs inte
+(`VAT_MISMATCH`). Motorn avgör aldrig själv att ett köp är momsfritt: det står i
+regeln som fallet pekar på, och vilket fall som gäller avgörs av maskinvillkoren.
+Ej eller delvis avdragsgill moms vid en positiv sats byggs fortfarande inte
+(`VAT_BRANCH_NOT_IMPLEMENTED`).
+
+## H. Beloppsformer för moms (VAT-FORMS-01, 2026-12-17)
+
+Motorn godtar ett underlags momsbelopp bara när det är exakt det belopp en känd formel ger.
+Formeln sats × beskattningsunderlag, avrundad matematiskt till helt öre, gäller alltid (E1, Formel B).
+
+En momsregel får därutöver namnge andra exakta formler i kolumnen `beloppsformer` på bladet
+Momsregler (`amount_forms` i `vat-rules-*.json`). Kolumnen är valfri; tom kolumn ger dagens beteende.
+
+| Namn | Formel |
+|---|---|
+| `gross_ore` | ersättningen inklusive moms, före separat öresutjämning, × sats / (100 + sats), avrundad matematiskt till helt öre. Vid 25 % är det 20 % av ersättningen |
+
+1. En form är en formel med ett enda resultat, aldrig ett spann. Ett belopp som ligger ett öre från
+   varje tillåten formel stoppas med `VAT_MISMATCH`, precis som förut.
+2. Motorn bokför alltid underlagets egna belopp. Formen avgör bara om raden får bokföras.
+3. Öresutjämningen ingår inte i formeln. Ersättningen är netto + moms; det avrundade belopp som
+   betalades är ett annat tal, och skillnaden bokförs som förut på öresutjämningskontot.
+4. Ett momsbelopp avrundat till hela kronor är ingen form. Okända namn, ett namn två gånger och en
+   form på en regel utan positiv sats är fel i masterdatan (V7 i generatorn, `MASTERDATA_INVALID` i motorn).
+5. Vilka regler som namnger en form är masterdata och granskarens beslut. Motorn och generatorn
+   innehåller ingen regel som gör det; testerna använder syntetiska regler.
+6. Ingen regel för vinstmarginalbeskattning ingår.

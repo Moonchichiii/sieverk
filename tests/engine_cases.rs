@@ -66,6 +66,7 @@ fn masterdata_with_confirmed_grus() -> Masterdata {
         .requires = vec![sieverk::ruleset::Requirement {
         fact: "payment_method".to_string(),
         equals: "company_account".to_string(),
+        ..Default::default()
     }];
     md
 }
@@ -142,6 +143,7 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 has_image,
                 business_use,
                 confirmed_facts,
+                payment_date: _,
             } => {
                 // Schema 1.1 has no named answers: none appear.
                 assert_eq!(confirmed_facts, &None);

@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import sys
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -419,6 +420,43 @@ def test_requirements_are_parsed_in_order_and_refused_when_malformed():
             parse_requirements(bad)
 
 
+def test_amount_requirements_take_bounds_and_nothing_else():
+    assert parse_requirements("net_amount<29600.00") == [{"fact": "net_amount", "below": "29600.00"}]
+    assert parse_requirements("net_amount >= 100.00; business_use=full; net_amount < 200.00") == [
+        {"fact": "net_amount", "at_least": "100.00", "below": "200.00"},
+        {"fact": "business_use", "equals": "full"},
+    ]
+    for bad in (
+        "net_amount=100.00",  # an amount is never matched as text
+        "business_use<100.00",  # not an amount of the row
+        "net_amount<100",  # exactly two decimals
+        "net_amount<100.0",
+        "net_amount<-100.00",
+        "net_amount<1e3",
+        "net_amount<100.00; net_amount<200.00",  # the same bound twice
+        "net_amount>=200.00; net_amount<200.00",  # an empty range
+        "net_amount>100.00",  # no such operator
+        "net_amount<=100.00",
+    ):
+        with pytest.raises(ValueError):
+            parse_requirements(bad)
+
+
+def test_an_example_must_itself_be_inside_its_cases_amount_bounds(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    case = next(r for r in s["Redovisningsfall"] if any(t["case_id"] == r["case_id"] and t["förväntade_rader"].strip() and not t["income_type"] for t in s["Tester"]))
+    example = next(t for t in s["Tester"] if t["case_id"] == case["case_id"] and t["förväntade_rader"].strip())
+    net = Decimal(example["total"]) - Decimal(example["moms"] or "0") - Decimal(example["öresutjämning"] or "0")
+    case["maskinvillkor"] = f"net_amount<{net:.2f}"  # the bound itself is outside
+    rep = Report(mode="draft")
+    validate(copy.deepcopy(s), taxonomy, rep)
+    assert any(e.startswith("V12") and "net_amount<" in e for e in rep.errors), rep.errors
+    case["maskinvillkor"] = f"net_amount<{net + Decimal('0.01'):.2f}"
+    rep = Report(mode="draft")
+    validate(copy.deepcopy(s), taxonomy, rep)
+    assert not any("maskinvillkor" in e for e in rep.errors), rep.errors
+
+
 def test_requirements_reach_the_ruleset_and_absent_ones_leave_no_key(sheets, taxonomy):
     s = copy.deepcopy(sheets)
     find(s["Redovisningsfall"], case_id="grus_och_material.default")["maskinvillkor"] = "anlaggning=underhall"
@@ -500,6 +538,20 @@ def test_vat_validity_and_classification_reach_the_vat_file(sheets, taxonomy):
     assert (rules["ing12"]["valid_from"], rules["ing12"]["valid_to"]) == ("2026-04-01", "2027-12-31")
     assert rules["ing_utan_moms"]["classification"] == "undantagen"
     assert not {"valid_from", "valid_to", "classification"} & set(rules["ing25"])
+
+
+def test_vat_amount_forms_are_names_the_generator_knows_and_reach_the_vat_file(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    find(s["Momsregler"], momsregel_id="ing25")["beloppsformer"] = "gross_ore"
+    files, _ = _emitted(s, taxonomy)
+    rules = {r["id"]: r for r in next(v for k, v in files.items() if k.startswith("vat"))["rules"]}
+    assert rules["ing25"]["amount_forms"] == ["gross_ore"]
+    assert "amount_forms" not in rules["ing12"]
+    # A whole-krona form, a span or a repeated name is no formula the generator knows.
+    for bad in ("net_krona", "within_one_krona", "gross_ore;gross_ore"):
+        t = copy.deepcopy(sheets)
+        find(t["Momsregler"], momsregel_id="ing25")["beloppsformer"] = bad
+        assert any(e.startswith("V7") and "ing25" in e for e in errors(t, taxonomy, "draft").errors), bad
 
 
 def test_an_example_states_the_two_answers_of_snapshot_1_3_and_absent_ones_leave_no_key(sheets, taxonomy):

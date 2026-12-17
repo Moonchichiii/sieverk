@@ -15,6 +15,7 @@ use crate::chart::{
     is_account_number, parse_chart, ChartProfile, Header, MasterdataError, Review, REVIEW_APPROVED,
     REVIEW_DRAFT,
 };
+use crate::money::Ore;
 use crate::sru::{parse_sru, validate_sru, SruTable};
 
 pub const VAT_SCHEMA: &str = "sieverk-vat/1";
@@ -47,8 +48,21 @@ pub struct VatRule {
     /// bucket; the value is masterdata, the engine only carries it.
     #[serde(default)]
     pub classification: Option<String>,
+    /// VAT-FORMS-01: other exact ways a document may have computed its VAT,
+    /// besides rate × net rounded to the öre. Each name is one formula, not
+    /// a tolerance; an empty list leaves the single formula. Masterdata.
+    #[serde(default)]
+    pub amount_forms: Vec<String>,
     pub review: Review,
 }
+
+/// VAT = the consideration including VAT, before any separate öre rounding,
+/// × rate / (100 + rate), rounded half up to the öre. At 25 % that is 20 %.
+pub const VAT_FORM_GROSS_ORE: &str = "gross_ore";
+/// The forms the engine knows. A VAT amount rounded to whole kronor is not
+/// one of them: only the amount to pay may be rounded, as a separate öre
+/// rounding, never the VAT itself.
+pub const VAT_AMOUNT_FORMS: [&str; 1] = [VAT_FORM_GROSS_ORE];
 
 impl VatRule {
     pub fn has_validity_period(&self) -> bool {
@@ -92,10 +106,103 @@ pub struct CounterRules {
 /// One machine-verifiable precondition of a case: the row must carry the
 /// named fact with exactly this value. The free-text `condition` explains;
 /// this is what the engine checks.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+///
+/// AMOUNT-RULES-01: a requirement on one of the row's own amounts states
+/// bounds instead of a value — `at_least` (the bound included), `below` (the
+/// bound excluded), or both — as kronor with exactly two decimals. The
+/// bounds are masterdata of this ruleset version; the engine holds none.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 pub struct Requirement {
     pub fact: String,
+    #[serde(default)]
     pub equals: String,
+    #[serde(default)]
+    pub at_least: Option<String>,
+    #[serde(default)]
+    pub below: Option<String>,
+}
+
+/// The receipt's amount excluding VAT and rounding, and its amount paid.
+pub const FACT_NET_AMOUNT: &str = "net_amount";
+pub const FACT_TOTAL_AMOUNT: &str = "total_amount";
+/// The facts that are amounts of the row. They take bounds, never a value,
+/// and are never a named answer (`snapshot::RESERVED_FACTS`).
+pub const AMOUNT_FACTS: [&str; 2] = [FACT_NET_AMOUNT, FACT_TOTAL_AMOUNT];
+
+/// A bound of an amount requirement: digits, a point and exactly two
+/// decimals, no sign. `None` for anything else — never repaired or rounded.
+pub fn amount_bound(text: &str) -> Option<Ore> {
+    let (whole, decimals) = text.split_once('.')?;
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if !digits(whole) || !digits(decimals) || decimals.len() != 2 {
+        return None;
+    }
+    Ore::parse(text)
+}
+
+impl Requirement {
+    pub fn is_amount(&self) -> bool {
+        self.at_least.is_some() || self.below.is_some()
+    }
+
+    /// `fact=value`, `fact>=bound`, `fact<bound`, or both bounds.
+    pub fn describe(&self) -> String {
+        if !self.is_amount() {
+            return format!("{}={}", self.fact, self.equals);
+        }
+        let low = self
+            .at_least
+            .as_ref()
+            .map(|b| format!("{}>={b}", self.fact));
+        let high = self.below.as_ref().map(|b| format!("{}<{b}", self.fact));
+        low.into_iter()
+            .chain(high)
+            .collect::<Vec<_>>()
+            .join(" and ")
+    }
+
+    /// Why the requirement is not well-formed, if it is not.
+    fn shape_error(&self) -> Option<String> {
+        if !is_fact_name(&self.fact) {
+            return Some("requires: fact must be a lower-case name".to_string());
+        }
+        let amount_fact = AMOUNT_FACTS.contains(&self.fact.as_str());
+        if !self.is_amount() {
+            return if amount_fact {
+                Some(format!(
+                    "requires: {} is an amount and takes at_least or below, not equals",
+                    self.fact
+                ))
+            } else if self.equals.trim().is_empty() {
+                Some("requires: equals must not be empty".to_string())
+            } else {
+                None
+            };
+        }
+        if !amount_fact {
+            return Some(format!(
+                "requires: {} is not an amount of the row (at_least and below apply to {})",
+                self.fact,
+                AMOUNT_FACTS.join(", ")
+            ));
+        }
+        if !self.equals.is_empty() {
+            return Some("requires: an amount requirement does not take equals".to_string());
+        }
+        let bound = |b: &Option<String>| b.as_deref().map(amount_bound);
+        let (low, high) = (bound(&self.at_least), bound(&self.below));
+        if low == Some(None) || high == Some(None) {
+            return Some(
+                "requires: a bound is kronor with exactly two decimals, without sign".to_string(),
+            );
+        }
+        if let (Some(Some(low)), Some(Some(high))) = (low, high) {
+            if low.0 >= high.0 {
+                return Some("requires: at_least must be lower than below".to_string());
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -230,6 +337,26 @@ pub fn parse_vat_rules(bytes: &[u8]) -> Result<VatRules, MasterdataError> {
                 return Err(MasterdataError::new(&path, "valid_from is after valid_to"));
             }
         }
+        for (i, form) in r.amount_forms.iter().enumerate() {
+            if !VAT_AMOUNT_FORMS.contains(&form.as_str()) {
+                return Err(MasterdataError::new(
+                    &path,
+                    "amount_forms may only name gross_ore",
+                ));
+            }
+            if r.amount_forms[..i].contains(form) {
+                return Err(MasterdataError::new(
+                    &path,
+                    "amount_forms names a form twice",
+                ));
+            }
+        }
+        if !r.amount_forms.is_empty() && r.rates.iter().all(|rate| rate == "0") {
+            return Err(MasterdataError::new(
+                &path,
+                "amount_forms has no meaning on a rule without a positive rate",
+            ));
+        }
         if r.rates.len() == 1 && r.rates[0] == "0" && blank(&r.classification) {
             return Err(MasterdataError::new(
                 &path,
@@ -354,11 +481,8 @@ pub fn parse_ruleset(bytes: &[u8]) -> Result<AccountingRuleset, MasterdataError>
         }
         let mut facts = HashSet::new();
         for req in &c.requires {
-            if !is_fact_name(&req.fact) || req.equals.trim().is_empty() {
-                return Err(MasterdataError::new(
-                    &path,
-                    "requires: fact must be a lower-case name and equals must not be empty",
-                ));
+            if let Some(why) = req.shape_error() {
+                return Err(MasterdataError::new(&path, why));
             }
             if !facts.insert(req.fact.as_str()) {
                 return Err(MasterdataError::new(

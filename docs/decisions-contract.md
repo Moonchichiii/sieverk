@@ -148,7 +148,7 @@ in snapshot order. Never fewer: a row without a decision is a stop.
 |---|---|
 | `status` | The engine's status: `Automatic` or `Conditional`. Draft masterdata never gives `Automatic`. |
 | `booking_date` | ISO date |
-| `booking_date_rule` | `SIE-DATE-01.payment_date` (cash method, an income with a payment date: the day it was paid) or `SIE-DATE-01.row_date` (every other case: the row's own date) — rule E5, partly implemented |
+| `booking_date_rule` | `SIE-DATE-01.payment_date` (cash method, an income or — from snapshot schema `"1.4"` — a receipt with a payment date: the day it was paid) or `SIE-DATE-01.row_date` (every other case: the row's own date) — rule E5, partly implemented |
 | `text` | The voucher text: the category or income type that matched the rule case (a masterdata name) |
 | `rule_case_id`, `vat_rule_id` | Ids of the accounting case and the VAT rule in the masterdata |
 | `counter_rule` | The counter-account row that was selected: `source`, `key`, `bookkeeping_method` (`null` for a row that applies to every method). A counter row has no id. |
@@ -269,7 +269,7 @@ export manifest uses; the sixth exists only here.
 | `BLOCKING_FINDINGS` | At least one blocking finding; `findings` says which |
 | `MANUAL_AUTOMATION` | The rule case or the counter row is `Manual` in the masterdata |
 | `ENTITY_NOT_VAT_REGISTERED` | `vat_registered` is not `yes`; rule E2 is not decided |
-| `VAT_BRANCH_NOT_IMPLEMENTED` | A VAT rule outside full deduction at one rate of 25, 12 or 6 per cent in the right direction |
+| `VAT_BRANCH_NOT_IMPLEMENTED` | A VAT rule in the wrong direction, or one without full deduction at a rate of 25, 12 or 6 per cent. A rule whose only rate is 0 and that states its classification is implemented from ZERO-VAT-01 on (a later engine than the one pinned in SkogsKvitto on 2026-12-16): the decision then has no `input_vat`/`output_vat` line |
 | `ROUNDING_NOT_IMPLEMENTED` | Öre rounding on the row and no rounding account in the masterdata |
 | `BOOKING_DATE_OUTSIDE_FISCAL_PERIOD` | The row would have lines, but its booking day is outside the snapshot's fiscal period (under the cash method: an income paid in another year). A year-end receivable is not implemented and not guessed. |
 

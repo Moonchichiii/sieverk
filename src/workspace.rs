@@ -223,6 +223,8 @@ pub struct ReceiptRow {
     pub business_use: Option<String>,
     /// Snapshot 1.3: the named answers as canonical JSON; `None` = none.
     pub confirmed_facts: Option<String>,
+    /// Snapshot 1.4: the day a paid invoice was paid; `None` = not stated.
+    pub payment_date: Option<NaiveDate>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,7 +328,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     confirmed_at             TEXT,
     selector_position        INTEGER NOT NULL,
     business_use             TEXT,
-    confirmed_facts          TEXT
+    confirmed_facts          TEXT,
+    payment_date             DATE
 );
 CREATE TABLE IF NOT EXISTS income_entries (
     id                 BIGINT  PRIMARY KEY,
@@ -444,7 +447,7 @@ CREATE TABLE IF NOT EXISTS accounting_cases (
         (source = 'receipt'
             AND total_ore IS NOT NULL AND receipt_vat_ore IS NOT NULL AND rounding_ore IS NOT NULL AND net_ore IS NOT NULL
             AND entry_type IS NOT NULL AND area IS NOT NULL AND has_image IS NOT NULL
-            AND ex_vat_ore IS NULL AND income_vat_ore IS NULL AND inc_vat_ore IS NULL AND payment_date IS NULL
+            AND ex_vat_ore IS NULL AND income_vat_ore IS NULL AND inc_vat_ore IS NULL
             AND income_type IS NULL AND document_count IS NULL)
         OR
         (source = 'income'
@@ -775,6 +778,9 @@ impl Workspace {
             ("income_entries", "payment_destination"),
             ("receipts", "confirmed_facts"),
             ("income_entries", "confirmed_facts"),
+            // CASH-DATE-01: likewise a file written before a receipt could
+            // state its payment day.
+            ("receipts", "payment_date"),
         ] {
             if self.column_type(table, column).is_err() {
                 return Err(WorkspaceError::Corrupt(format!(
@@ -1115,7 +1121,7 @@ impl Workspace {
             "SELECT id, source_key, property_id, ordinal_number, vendor, date, category, entry_type, \
              area, requires_business_share, investment_risk, vat_check, sensitive, total_ore, vat_ore, \
              rounding_ore, net_ore, payment_method, note, has_image, confirmed_at, selector_position, \
-             business_use, confirmed_facts FROM receipts ORDER BY selector_position",
+             business_use, confirmed_facts, payment_date FROM receipts ORDER BY selector_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ReceiptRow {
@@ -1143,6 +1149,7 @@ impl Workspace {
                 selector_position: r.get(21)?,
                 business_use: r.get(22)?,
                 confirmed_facts: r.get(23)?,
+                payment_date: r.get(24)?,
             })
         })?;
         collect(rows)
@@ -1621,6 +1628,7 @@ fn collect<T, I: Iterator<Item = duckdb::Result<T>>>(rows: I) -> Result<Vec<T>, 
 /// never fail half-way on a date. Field names address the offending value.
 struct ParsedDates {
     receipts: Vec<NaiveDate>,
+    receipt_paid: Vec<Option<NaiveDate>>,
     incomes: Vec<(NaiveDate, Option<NaiveDate>)>,
     audit_received: Vec<Option<NaiveDate>>,
 }
@@ -1628,8 +1636,13 @@ struct ParsedDates {
 impl ParsedDates {
     fn parse_all(snapshot: &Snapshot) -> Result<Self, WorkspaceError> {
         let mut receipts = Vec::with_capacity(snapshot.receipts.len());
+        let mut receipt_paid = Vec::with_capacity(snapshot.receipts.len());
         for (i, r) in snapshot.receipts.iter().enumerate() {
             receipts.push(parse_date(&format!("receipts[{i}].date"), &r.date)?);
+            receipt_paid.push(match &r.payment_date {
+                Some(d) => Some(parse_date(&format!("receipts[{i}].payment_date"), d)?),
+                None => None,
+            });
         }
         let mut incomes = Vec::with_capacity(snapshot.income_entries.len());
         for (i, e) in snapshot.income_entries.iter().enumerate() {
@@ -1652,6 +1665,7 @@ impl ParsedDates {
         }
         Ok(Self {
             receipts,
+            receipt_paid,
             incomes,
             audit_received,
         })
@@ -1757,6 +1771,7 @@ fn append_snapshot(
                 i as i32,
                 r.business_use.as_deref(),
                 facts_json(&r.confirmed_facts)?.as_deref(),
+                dates.receipt_paid[i],
             ])?;
         }
         app.flush()?;
@@ -2382,7 +2397,7 @@ fn check_run_rows(
             && c.ex_vat.is_none()
             && c.income_vat.is_none()
             && c.inc_vat.is_none()
-            && c.payment_date.is_none()
+            && c.payment_date == r.payment_date
             && c.income_type.is_none()
             && c.document_count.is_none();
         if !mirror_ok {

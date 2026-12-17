@@ -1671,7 +1671,7 @@ fn d02_version_states_the_engine_in_one_canonical_line() {
             "fingerprints": { "source": SOURCE_FINGERPRINT, "decision": DECISION_FINGERPRINT },
             // CONDITIONAL-RULES-01: the schemas this build reads, so that a
             // consumer sending 1.3 can refuse a build that does not.
-            "snapshot_schemas": ["1.0", "1.1", "1.2", "1.3"],
+            "snapshot_schemas": ["1.0", "1.1", "1.2", "1.3", "1.4"],
         })
     );
     assert_eq!(
@@ -1829,4 +1829,680 @@ fn d02_a_refused_run_removes_its_own_work_files_and_nothing_else() {
         mini(|_| {}),
         "the snapshot is as it was"
     );
+}
+
+// ---------------------------------------------------------------------------
+// ZERO-VAT-01 and AMOUNT-RULES-01 — through `decide` and `export-sie`
+// ---------------------------------------------------------------------------
+
+/// A copy of the synthetic root where `bransle.default` is posted under a
+/// rate-0 rule. The rule, its classification and the choice of case are TEST
+/// ONLY — not an accounting decision and not in any tracked masterdata.
+fn zero_vat_root(sb: &Sandbox, name: &str) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let mut zero = rules
+            .iter()
+            .find(|r| r["id"] == "ing25")
+            .expect("ing25")
+            .clone();
+        zero["id"] = "ing0".into();
+        zero["rates"] = json!(["0"]);
+        zero["classification"] = "test_undantagen".into();
+        zero["deductibility"] = "ingen".into();
+        rules.push(zero);
+    });
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        case_mut(v, "bransle.default")["vat_rule"] = "ing0".into();
+    });
+    root
+}
+
+fn case_mut<'a>(ruleset: &'a mut Value, case_id: &str) -> &'a mut Value {
+    ruleset["cases"]
+        .as_array_mut()
+        .expect("cases")
+        .iter_mut()
+        .find(|c| c["case_id"] == case_id)
+        .unwrap_or_else(|| panic!("case {case_id}"))
+}
+
+fn finding_codes(row: &Value) -> Vec<String> {
+    row["findings"]
+        .as_array()
+        .expect("findings")
+        .iter()
+        .map(|f| f["code"].as_str().expect("code").to_string())
+        .collect()
+}
+
+// A receipt without VAT under a classified rate-0 rule gets two lines: the
+// expense and the counter account, equal to the öre. No VAT line exists.
+// The same receipt reaches the SI file as a balanced two-row voucher.
+#[test]
+fn zero_vat_a_receipt_without_vat_is_posted_without_a_vat_line() {
+    let sb = Sandbox::new("zero-vat");
+    let root = zero_vat_root(&sb, "md-zero");
+    let exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", "1000.00");
+    let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+
+    let doc = decide_with(&sb, "posted", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    let found = lines(r);
+    assert_eq!(found.len(), 2, "{r}");
+    assert_eq!(found[0]["role"], "expense");
+    assert_eq!(found[0]["debit"], "1000.00");
+    assert_eq!(found[0]["amount_source"], "net_amount");
+    assert_eq!(found[1]["role"], "counter");
+    assert_eq!(found[1]["credit"], "1000.00");
+    assert!(found.iter().all(|l| l["role"] != "input_vat"));
+    assert_eq!(r["decision"]["debit_total"], r["decision"]["credit_total"]);
+    assert_eq!(signed_lines(r).iter().map(|l| l.1).sum::<i64>(), 0);
+    // The receipt under the 25 % rule is untouched by the new branch.
+    assert_eq!(lines(row(&doc, "receipt:102")).len(), 3);
+
+    let e = export_with(&sb, "posted", &raw, &root);
+    assert!(e.success, "{}", e.stderr);
+    let vouchers = vouchers_by_number(&e.si.expect("SI file"));
+    let two_rows: Vec<_> = vouchers.values().filter(|v| v.2.len() == 2).collect();
+    assert_eq!(two_rows.len(), 1, "{vouchers:?}");
+    let amounts: Vec<i64> = two_rows[0].2.iter().map(|l| l.1).collect();
+    assert_eq!(amounts, vec![100_000, -100_000]);
+    for v in vouchers.values() {
+        assert_eq!(v.2.iter().map(|l| l.1).sum::<i64>(), 0, "{v:?}");
+    }
+}
+
+// A row that states VAT contradicts a rule that carries none: it stops with
+// VAT_MISMATCH and is never posted as if the VAT were not there.
+#[test]
+fn zero_vat_a_receipt_that_states_vat_is_never_posted_under_a_rate_0_rule() {
+    let sb = Sandbox::new("zero-vat-mismatch");
+    let root = zero_vat_root(&sb, "md-zero");
+    let doc = decide_with(&sb, "vat", &mini(|_| {}), &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+}
+
+// A rate-0 rule in the wrong direction stays the explicit not-implemented
+// stop, and one that needs manual review stays UNRESOLVED_VAT.
+#[test]
+fn zero_vat_the_other_gates_of_a_vat_rule_still_hold() {
+    let sb = Sandbox::new("zero-vat-gates");
+    let exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", "1000.00");
+    let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+
+    let root = zero_vat_root(&sb, "md-direction");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["direction"] = "utgående".into();
+        zero["vat_account"] = "2610".into();
+    });
+    let doc = decide_with(&sb, "direction", &raw, &root).ok().doc();
+    assert_eq!(
+        row(&doc, "receipt:101")["stop"]["code"],
+        "VAT_BRANCH_NOT_IMPLEMENTED"
+    );
+
+    let root = zero_vat_root(&sb, "md-review");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["manual_review"] = true.into();
+    });
+    let doc = decide_with(&sb, "review", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"UNRESOLVED_VAT".to_string()),
+        "{r}"
+    );
+}
+
+// Öre rounding on a receipt without VAT: three lines, balanced to the öre on
+// either sign. Account 4470 as rounding account is TEST ONLY.
+#[test]
+fn zero_vat_rounding_balances_to_the_ore_without_a_vat_line() {
+    let sb = Sandbox::new("zero-vat-rounding");
+    let root = zero_vat_root(&sb, "md-zero-rounding");
+    edit_json(&masterdata_file(&root, "counter-accounts-"), |v| {
+        v["rounding_account"] = "4470".into();
+    });
+    for (tag, rounding, total, side) in [
+        ("pos", "0.49", "1000.49", "debit"),
+        ("neg", "-0.01", "999.99", "credit"),
+    ] {
+        let mut exempt = receipt(101, "Bränsle", "2026-03-14", "1000.00", "0.00", total);
+        exempt["rounding_amount"] = rounding.into();
+        let raw = mini(|v| v["receipts"] = json!([exempt, r2()]));
+        let doc = decide_with(&sb, tag, &raw, &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        let found = lines(r);
+        assert_eq!(found.len(), 3, "{tag}: {r}");
+        assert_eq!(found[1]["credit"], total, "{tag}: the counter line");
+        assert_eq!(found[2]["role"], "rounding", "{tag}");
+        assert_eq!(found[2][side], rounding.trim_start_matches('-'), "{tag}");
+        assert_eq!(
+            signed_lines(r).iter().map(|l| l.1).sum::<i64>(),
+            0,
+            "{tag}: balanced"
+        );
+        let e = export_with(&sb, tag, &raw, &root);
+        assert!(e.success, "{tag}: {}", e.stderr);
+        for v in vouchers_by_number(&e.si.expect("SI file")).values() {
+            assert_eq!(v.2.iter().map(|l| l.1).sum::<i64>(), 0, "{tag}: {v:?}");
+        }
+    }
+}
+
+fn amount_root(sb: &Sandbox, name: &str, requires: Value) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        case_mut(v, "bransle.default")["requires"] = requires;
+    });
+    root
+}
+
+// The bound itself: `below` excludes it, `at_least` includes it, one öre on
+// either side decides. Receipt 101 has a net amount of exactly 800.00. The
+// bounds are TEST ONLY — no amount limit is an accounting decision here.
+#[test]
+fn amount_rules_the_bound_is_exact_to_the_ore() {
+    let sb = Sandbox::new("amount-bound");
+    for (tag, requires, posted) in [
+        (
+            "below-at",
+            json!([{"fact": "net_amount", "below": "800.00"}]),
+            false,
+        ),
+        (
+            "below-over",
+            json!([{"fact": "net_amount", "below": "800.01"}]),
+            true,
+        ),
+        (
+            "least-at",
+            json!([{"fact": "net_amount", "at_least": "800.00"}]),
+            true,
+        ),
+        (
+            "least-over",
+            json!([{"fact": "net_amount", "at_least": "800.01"}]),
+            false,
+        ),
+        (
+            "range-in",
+            json!([{"fact": "net_amount", "at_least": "800.00", "below": "800.01"}]),
+            true,
+        ),
+        (
+            "range-out",
+            json!([{"fact": "net_amount", "at_least": "799.99", "below": "800.00"}]),
+            false,
+        ),
+        // The amount paid is another amount than the net one: 1000.00 here.
+        (
+            "total-at",
+            json!([{"fact": "total_amount", "below": "1000.00"}]),
+            false,
+        ),
+        (
+            "total-over",
+            json!([{"fact": "total_amount", "below": "1000.01"}]),
+            true,
+        ),
+    ] {
+        let root = amount_root(&sb, &format!("md-{tag}"), requires);
+        let doc = decide_with(&sb, tag, &mini(|_| {}), &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            assert_eq!(lines(r).len(), 3, "{tag}");
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS", "{tag}");
+            // The only blocking reason; the fixture row also lacks an image (a warning).
+            assert_eq!(finding_codes(r)[0], "UNMAPPED_CATEGORY", "{tag}");
+            assert!(!finding_codes(r).iter().any(|c| c.contains("VAT")), "{tag}");
+        }
+        // The other receipt's category states no amount requirement.
+        assert!(row(&doc, "receipt:102")["stop"].is_null(), "{tag}");
+    }
+}
+
+// An amount alone never says that a purchase stands by itself. A case for a
+// purchase under a bound that also requires the customer's own answer is
+// chosen only with both; without the answer the default case decides, and a
+// default without an account stops the row with its question.
+#[test]
+fn amount_rules_a_bound_and_an_answer_select_a_case_only_together() {
+    let sb = Sandbox::new("amount-case");
+    let root = sb.masterdata_copy("md-two-cases");
+    edit_json(&masterdata_file(&root, "ruleset-"), |v| {
+        let mut small = case_mut(v, "bransle.default").clone();
+        small["case_id"] = "bransle.test_small".into();
+        small["is_default"] = false.into();
+        small["account"] = "5410".into();
+        small["requires"] = json!([
+            {"fact": "net_amount", "below": "1000.00"},
+            {"fact": "test_stands_alone", "equals": "yes"}
+        ]);
+        let default = case_mut(v, "bransle.default");
+        default["automation"] = "Manual".into();
+        default["account"] = Value::Null;
+        default["vat_rule"] = Value::Null;
+        default["question"] = "TEST: hör köpet ihop med ett större?".into();
+        v["cases"].as_array_mut().expect("cases").push(small);
+    });
+    let with_answer = |answer: Option<&str>, net: &str, vat: &str, total: &str| {
+        let mut r = receipt(101, "Bränsle", "2026-03-14", net, vat, total);
+        if let Some(a) = answer {
+            r["confirmed_facts"] = json!({"test_stands_alone": a});
+        }
+        mini(|v| {
+            v["schema_version"] = "1.3".into();
+            v["receipts"] = json!([r, r2()]);
+        })
+    };
+
+    let raw = with_answer(Some("yes"), "800.00", "200.00", "1000.00");
+    let doc = decide_with(&sb, "both", &raw, &root).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    assert_eq!(lines(r)[0]["account"], "5410");
+    assert_eq!(lines(r)[0]["rule_id"], "bransle.test_small");
+
+    for (tag, raw) in [
+        (
+            "no-answer",
+            with_answer(None, "800.00", "200.00", "1000.00"),
+        ),
+        (
+            "other-answer",
+            with_answer(Some("no"), "800.00", "200.00", "1000.00"),
+        ),
+        (
+            "at-bound",
+            with_answer(Some("yes"), "1000.00", "250.00", "1250.00"),
+        ),
+    ] {
+        let doc = decide_with(&sb, tag, &raw, &root).ok().doc();
+        let r = row(&doc, "receipt:101");
+        assert!(r["decision"].is_null(), "{tag}: {r}");
+        assert_eq!(r["stop"]["code"], "BLOCKING_FINDINGS", "{tag}");
+        // The only blocking reason; the fixture row also lacks an image (a warning).
+        assert_eq!(finding_codes(r)[0], "UNMAPPED_CATEGORY", "{tag}");
+        assert!(!finding_codes(r).iter().any(|c| c.contains("VAT")), "{tag}");
+    }
+}
+
+// A bound is read as written or not at all, and an amount is never an answer.
+#[test]
+fn amount_rules_malformed_requirements_and_answers_are_refused() {
+    let sb = Sandbox::new("amount-refused");
+    for (tag, requires) in [
+        (
+            "equals",
+            json!([{"fact": "net_amount", "equals": "800.00"}]),
+        ),
+        (
+            "not-amount",
+            json!([{"fact": "business_use", "below": "800.00"}]),
+        ),
+        (
+            "mixed",
+            json!([{"fact": "net_amount", "equals": "x", "below": "800.00"}]),
+        ),
+        (
+            "no-decimals",
+            json!([{"fact": "net_amount", "below": "800"}]),
+        ),
+        (
+            "one-decimal",
+            json!([{"fact": "net_amount", "below": "800.0"}]),
+        ),
+        (
+            "signed",
+            json!([{"fact": "net_amount", "below": "-800.00"}]),
+        ),
+        ("plus", json!([{"fact": "net_amount", "below": "+800.00"}])),
+        (
+            "spaces",
+            json!([{"fact": "net_amount", "below": " 800.00"}]),
+        ),
+        (
+            "empty-range",
+            json!([{"fact": "net_amount", "at_least": "800.00", "below": "800.00"}]),
+        ),
+    ] {
+        let root = amount_root(&sb, &format!("md-{tag}"), requires);
+        decide_with(&sb, tag, &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+    }
+    let mut named = r1();
+    named["confirmed_facts"] = json!({"net_amount": "1.00"});
+    let raw = mini(|v| {
+        v["schema_version"] = "1.3".into();
+        v["receipts"] = json!([named, r2()]);
+    });
+    decide(&sb, "named-amount", &raw).refused("SNAPSHOT_REJECTED");
+}
+
+fn forms_root(sb: &Sandbox, name: &str, rule: &str, forms: Value) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let found = rules.iter_mut().find(|r| r["id"] == rule).expect("rule");
+        found["amount_forms"] = forms;
+    });
+    root
+}
+
+// VAT-FORMS-01. A receipt often states VAT as a fifth of the price paid, and
+// that amount can differ by one öre from a quarter of the net amount. The
+// rule may name that formula; then exactly its result is accepted, and the
+// row's own amounts are posted. One öre off both formulas is still refused.
+// Which formulas a real rule names is an accounting decision — TEST ONLY.
+#[test]
+fn vat_forms_a_fifth_of_the_price_is_accepted_only_when_the_rule_names_it() {
+    let sb = Sandbox::new("vat-forms-gross");
+    // 10.02 paid: a fifth is 2.00 (2.004); a quarter of the net 8.02 is 2.01 (2.005).
+    let fifth = || receipt(101, "Bränsle", "2026-03-14", "8.02", "2.00", "10.02");
+    let off = || receipt(101, "Bränsle", "2026-03-14", "8.03", "1.99", "10.02");
+    let plain = sb.masterdata_copy("md-plain");
+    let named = forms_root(&sb, "md-gross", "ing25", json!(["gross_ore"]));
+
+    let raw = mini(|v| v["receipts"] = json!([fifth(), r2()]));
+    let r = decide_with(&sb, "plain", &raw, &plain).ok().doc();
+    let r = row(&r, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+
+    let doc = decide_with(&sb, "named", &raw, &named).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+    amounts.sort();
+    assert_eq!(
+        amounts,
+        [-1002, 200, 802],
+        "the row's own amounts, to the öre"
+    );
+    // The ordinary formula still holds beside the named one.
+    assert!(row(&doc, "receipt:102")["stop"].is_null());
+
+    let raw = mini(|v| v["receipts"] = json!([off(), r2()]));
+    let doc = decide_with(&sb, "off", &raw, &named).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+}
+
+// The same formula on an income: 1001.01 received, a fifth is 200.20
+// (200.202); a quarter of the net 800.81 is 200.20 too, so that row needs no
+// form. 1002.02 received: a fifth is 200.40 (200.404), a quarter of the net
+// 801.62 is 200.41 (200.405). VAT stated in whole kronor is no formula at
+// all: only the amount to pay may be rounded, never the VAT.
+#[test]
+fn vat_forms_an_income_follows_the_same_formula_and_whole_krona_vat_is_refused() {
+    let sb = Sandbox::new("vat-forms-income");
+    let plain = sb.masterdata_copy("md-plain");
+    let named = forms_root(&sb, "md-gross-out", "utg25", json!(["gross_ore"]));
+    let entry = |ex: &str, vat: &str, inc: &str| {
+        income(201, "2026-04-20", Some("2026-05-05"), ex, vat, inc)
+    };
+    for (tag, ex, vat, inc, root, posted) in [
+        ("plain", "801.62", "200.40", "1002.02", &plain, false),
+        ("fifth", "801.62", "200.40", "1002.02", &named, true),
+        ("quarter", "801.61", "200.40", "1002.01", &named, true),
+        ("one-ore-off", "801.63", "200.39", "1002.02", &named, false),
+        (
+            "whole-krona-down",
+            "1001.00",
+            "250.00",
+            "1251.00",
+            &named,
+            false,
+        ),
+        (
+            "whole-krona-up",
+            "1002.00",
+            "251.00",
+            "1253.00",
+            &named,
+            false,
+        ),
+    ] {
+        let raw = mini(|v| v["income_entries"] = json!([entry(ex, vat, inc)]));
+        let doc = decide_with(&sb, tag, &raw, root).ok().doc();
+        let r = row(&doc, "income:201");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            assert_eq!(
+                signed_lines(r).iter().map(|l| l.1).sum::<i64>(),
+                0,
+                "{tag}: balanced"
+            );
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert!(
+                finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+                "{tag}: {r}"
+            );
+        }
+    }
+}
+
+// The öre rounding of the amount paid stays outside the formula. A purchase
+// of 12.47 is paid as 12.00 with a rounding of -0.47. A fifth of 12.47 is
+// 2.49 and is accepted; a fifth of the 12.00 actually paid, 2.40, is not.
+#[test]
+fn vat_forms_the_ore_rounding_is_kept_apart_from_the_formula() {
+    let sb = Sandbox::new("vat-forms-rounding");
+    let named = forms_root(&sb, "md-gross-r", "ing25", json!(["gross_ore"]));
+    edit_json(&masterdata_file(&named, "counter-accounts-"), |v| {
+        v["rounding_account"] = "4470".into();
+    });
+    for (tag, net, vat, posted) in [
+        ("before", "9.98", "2.49", true),
+        ("after", "10.07", "2.40", false),
+    ] {
+        let mut paid = receipt(101, "Bränsle", "2026-03-14", net, vat, "12.00");
+        paid["rounding_amount"] = "-0.47".into();
+        let raw = mini(|v| v["receipts"] = json!([paid, r2()]));
+        let doc = decide_with(&sb, tag, &raw, &named).ok().doc();
+        let r = row(&doc, "receipt:101");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+            amounts.sort();
+            assert_eq!(amounts, [-1200, -47, 249, 998], "{tag}: to the öre");
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert!(
+                finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+                "{tag}: {r}"
+            );
+        }
+    }
+}
+
+// A form is a name the engine knows. An unknown name, a repeated name and a
+// form on a rule without a positive rate are refused as masterdata errors.
+#[test]
+fn vat_forms_unknown_or_meaningless_forms_are_refused() {
+    let sb = Sandbox::new("vat-forms-refused");
+    for (tag, forms) in [
+        ("unknown", json!(["within_one_krona"])),
+        ("krona", json!(["net_krona"])),
+        ("twice", json!(["gross_ore", "gross_ore"])),
+    ] {
+        let root = forms_root(&sb, &format!("md-{tag}"), "ing25", forms);
+        decide_with(&sb, tag, &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+    }
+    let root = zero_vat_root(&sb, "md-zero-form");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["amount_forms"] = json!(["gross_ore"]);
+    });
+    decide_with(&sb, "zero", &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+}
+
+// CASH-DATE-01. A paid invoice states, from snapshot 1.4, the day it was
+// paid. Under the cash method it is booked on that day; the receipt's own
+// date is kept as it is and the two are never mixed. `paid` is the payment
+// date put on receipt 101 (dated 2026-03-14); the fiscal year is 2026.
+fn paid_snapshot(method: &str, paid: Option<&str>, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    mini(|v| {
+        v["schema_version"] = "1.4".into();
+        set_method(v, method);
+        let mut invoice = r1();
+        if let Some(day) = paid {
+            invoice["payment_date"] = day.into();
+        }
+        edit(&mut invoice);
+        v["receipts"] = json!([invoice, r2()]);
+    })
+}
+
+#[test]
+fn cash_date_a_paid_invoice_is_booked_on_the_day_it_was_paid() {
+    let sb = Sandbox::new("cash-date");
+    for (tag, method, paid, day, rule) in [
+        // Paid on the invoice day itself.
+        (
+            "same-day",
+            "cash",
+            Some("2026-03-14"),
+            "2026-03-14",
+            "SIE-DATE-01.payment_date",
+        ),
+        // Paid later the same year: the payment day, not the invoice day.
+        (
+            "later",
+            "cash",
+            Some("2026-11-30"),
+            "2026-11-30",
+            "SIE-DATE-01.payment_date",
+        ),
+        // Paid before the invoice day (a prepayment): still the payment day.
+        (
+            "earlier",
+            "cash",
+            Some("2026-02-01"),
+            "2026-02-01",
+            "SIE-DATE-01.payment_date",
+        ),
+        // No payment date stated: the receipt's own date, as before.
+        (
+            "missing",
+            "cash",
+            None,
+            "2026-03-14",
+            "SIE-DATE-01.row_date",
+        ),
+        // The invoicing method books on the invoice day whatever was paid when.
+        (
+            "invoicing",
+            "invoice",
+            Some("2026-11-30"),
+            "2026-03-14",
+            "SIE-DATE-01.row_date",
+        ),
+    ] {
+        let raw = paid_snapshot(method, paid, |_| {});
+        let doc = decide(&sb, tag, &raw).ok().doc();
+        let r = row(&doc, "receipt:101");
+        assert!(r["stop"].is_null(), "{tag}: {r}");
+        assert_eq!(r["decision"]["booking_date"], day, "{tag}");
+        assert_eq!(r["decision"]["booking_date_rule"], rule, "{tag}");
+        // One voucher, one VAT line, the same amounts whatever the day.
+        let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+        amounts.sort();
+        assert_eq!(amounts, [-100000, 20000, 80000], "{tag}");
+        // The other receipt states no payment date and keeps its own day.
+        assert_eq!(
+            row(&doc, "receipt:102")["decision"]["booking_date_rule"],
+            "SIE-DATE-01.row_date",
+            "{tag}"
+        );
+        // The file carries exactly one voucher on that day for these amounts.
+        let e = export_with(&sb, tag, &raw, &repo(SYNTHETIC_ROOT));
+        assert!(e.success, "{tag}: {}", e.stderr);
+        let on_day: Vec<_> = vouchers_by_number(&e.si.expect("SI file"))
+            .into_values()
+            .filter(|v| v.2.iter().any(|l| l.1 == -100000))
+            .collect();
+        assert_eq!(on_day.len(), 1, "{tag}: booked once");
+        assert_eq!(on_day[0].0, day.replace('-', ""), "{tag}: voucher date");
+    }
+}
+
+// An invoice of this year paid after the year's end is not this year's
+// voucher under the cash method. It is stopped with the payment day stated
+// and never booked on the invoice day instead; the file is refused as a
+// whole, so its VAT can be booked in neither year twice. What the year-end
+// itself requires is a separate, unimplemented contract.
+#[test]
+fn cash_date_an_invoice_paid_after_the_year_end_is_never_booked_in_the_invoice_year() {
+    let sb = Sandbox::new("cash-date-next-year");
+    let raw = paid_snapshot("cash", Some("2027-01-10"), |_| {});
+    let doc = decide(&sb, "next", &raw).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert_eq!(r["stop"]["code"], "BOOKING_DATE_OUTSIDE_FISCAL_PERIOD");
+    assert_eq!(r["stop"]["booking_date"], "2027-01-10");
+    assert_eq!(r["stop"]["booking_date_rule"], "SIE-DATE-01.payment_date");
+    let e = export_with(&sb, "next", &raw, &repo(SYNTHETIC_ROOT));
+    assert!(!e.success && e.si.is_none(), "no file: {}", e.stderr);
+}
+
+// An unpaid invoice has no payment day and no counter account: it stops as
+// before. One that states a payment day all the same contradicts itself and
+// is refused. A snapshot older than 1.4 cannot state the field at all, and a
+// payment date that is no date is refused.
+#[test]
+fn cash_date_unpaid_and_malformed_rows_are_refused() {
+    let sb = Sandbox::new("cash-date-refused");
+    let unpaid = paid_snapshot("cash", None, |r| {
+        r["payment_method"] = "supplier_credit".into();
+    });
+    let doc = decide(&sb, "unpaid", &unpaid).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"UNRESOLVED_COUNTER_ACCOUNT".to_string()),
+        "{r}"
+    );
+
+    let contradiction = paid_snapshot("cash", Some("2026-04-01"), |r| {
+        r["payment_method"] = "supplier_credit".into();
+    });
+    decide(&sb, "contradiction", &contradiction).refused("SNAPSHOT_REJECTED");
+
+    let old = mini(|v| {
+        v["schema_version"] = "1.3".into();
+        let mut invoice = r1();
+        invoice["payment_date"] = "2026-04-01".into();
+        v["receipts"] = json!([invoice, r2()]);
+    });
+    decide(&sb, "old-schema", &old).refused("SNAPSHOT_REJECTED");
+
+    let no_date = paid_snapshot("cash", Some("2026-02-30"), |_| {});
+    let refused = decide(&sb, "no-date", &no_date);
+    assert!(!refused.success, "a day that does not exist is refused");
 }
