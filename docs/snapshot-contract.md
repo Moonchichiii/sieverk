@@ -408,3 +408,46 @@ and is refused, never read as if no receipt stated a payment day.
 Evidence: `fixtures/snapshots/testgarden-2026-1.4.json` with Django's digest
 in `django-digests.json`; tests `cash_date_*` in `tests/decide.rs` and
 `schema_1_4_carries_the_receipt_payment_date_and_keeps_djangos_digest`.
+
+## 12. Amendment log — schema `"1.5"` (a receipt's VAT per rate, VAT-PARTS-01)
+
+Status: IMPLEMENTED in the engine, 2026-12-17; not yet pinned by a consumer.
+
+Schema `"1.5"` is schema `"1.4"` plus one optional field on a receipt row:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `receipts[].vat_parts` | array or `null` | The VAT of the document per rate, as the document states it. `null` = the receipt states one rate, as before. |
+
+Each element is an object with exactly three fields: `rate` (`"25"`, `"12"`,
+`"6"` or `"0"`; `"0"` is a part without VAT), `base` (the taxable amount of the
+part) and `vat` (the VAT on it), both amount strings with two decimals.
+
+Rules:
+
+- The receipt's own amounts are unchanged. The parts say how `net_amount` and
+  `vat_amount` are made up; they never replace them.
+- The snapshot is refused when the parts are not the receipt's amounts exactly:
+  the `base` values sum to `net_amount` and the `vat` values to `vat_amount`,
+  to the öre. Also refused: an empty array, a rate outside the four, a rate
+  stated twice, a `base` that is not positive, VAT on a `"0"` part, an unknown
+  field, and the field in a snapshot of an earlier schema.
+- Whether a part may be posted is masterdata, not the snapshot: a part at
+  another rate than the rule case's own VAT rule needs exactly one rule with
+  that single rate among the case's `vat_part_rules`. Without it the row stops
+  with `UNRESOLVED_VAT`.
+- A rule case whose own VAT rule is a classified rate-0 rule has a rate of
+  zero: a single part without VAT under it is posted exactly as the same
+  receipt without `vat_parts`. A part that carries VAT stops the row with
+  `VAT_MISMATCH`, whatever the case names.
+- Each part with VAT must be one of the exact amounts its rule allows (rate ×
+  base to the öre, and the forms the rule names). A part one öre off stops the
+  row with `VAT_MISMATCH`. There is no tolerance.
+- A receipt without `vat_parts` is checked exactly as before. Naming part
+  rules on a case relaxes nothing for such a receipt.
+- The voucher keeps its form: the net on the expense account, the whole VAT on
+  the rule's VAT account (no VAT line when every part is without VAT), the
+  total on the counter account. A part rule that posts on another VAT account
+  than the case's own rule is not implemented and stops the row.
+- The field does not decide whether an expense belongs to the business or
+  whether its VAT is deductible. Those are the rule case's conditions.

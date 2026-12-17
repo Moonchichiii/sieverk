@@ -225,6 +225,20 @@ pub struct ReceiptRow {
     pub confirmed_facts: Option<String>,
     /// Snapshot 1.4: the day a paid invoice was paid; `None` = not stated.
     pub payment_date: Option<NaiveDate>,
+    /// Snapshot 1.5: the document's VAT per rate, as JSON in the snapshot's
+    /// order; `None` = one rate. Read with `ReceiptRow::parts`.
+    pub vat_parts: Option<String>,
+}
+
+impl ReceiptRow {
+    /// The receipt's VAT parts (VAT-PARTS-01); empty = one rate, as before.
+    pub fn parts(&self) -> Result<Vec<crate::snapshot::VatPart>, WorkspaceError> {
+        match &self.vat_parts {
+            None => Ok(Vec::new()),
+            Some(text) => serde_json::from_str(text)
+                .map_err(|e| WorkspaceError::Corrupt(format!("receipts.vat_parts: {e}"))),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -329,7 +343,8 @@ CREATE TABLE IF NOT EXISTS receipts (
     selector_position        INTEGER NOT NULL,
     business_use             TEXT,
     confirmed_facts          TEXT,
-    payment_date             DATE
+    payment_date             DATE,
+    vat_parts                TEXT
 );
 CREATE TABLE IF NOT EXISTS income_entries (
     id                 BIGINT  PRIMARY KEY,
@@ -781,6 +796,9 @@ impl Workspace {
             // CASH-DATE-01: likewise a file written before a receipt could
             // state its payment day.
             ("receipts", "payment_date"),
+            // VAT-PARTS-01: likewise a file written before a receipt could
+            // state its VAT per rate.
+            ("receipts", "vat_parts"),
         ] {
             if self.column_type(table, column).is_err() {
                 return Err(WorkspaceError::Corrupt(format!(
@@ -1121,7 +1139,7 @@ impl Workspace {
             "SELECT id, source_key, property_id, ordinal_number, vendor, date, category, entry_type, \
              area, requires_business_share, investment_risk, vat_check, sensitive, total_ore, vat_ore, \
              rounding_ore, net_ore, payment_method, note, has_image, confirmed_at, selector_position, \
-             business_use, confirmed_facts, payment_date FROM receipts ORDER BY selector_position",
+             business_use, confirmed_facts, payment_date, vat_parts FROM receipts ORDER BY selector_position",
         )?;
         let rows = stmt.query_map([], |r| {
             Ok(ReceiptRow {
@@ -1150,6 +1168,7 @@ impl Workspace {
                 business_use: r.get(22)?,
                 confirmed_facts: r.get(23)?,
                 payment_date: r.get(24)?,
+                vat_parts: r.get(25)?,
             })
         })?;
         collect(rows)
@@ -1772,6 +1791,7 @@ fn append_snapshot(
                 r.business_use.as_deref(),
                 facts_json(&r.confirmed_facts)?.as_deref(),
                 dates.receipt_paid[i],
+                parts_json(&r.vat_parts)?.as_deref(),
             ])?;
         }
         app.flush()?;
@@ -2239,6 +2259,17 @@ fn facts_json(
     serde_json::to_string(facts)
         .map(Some)
         .map_err(|e| WorkspaceError::Corrupt(format!("confirmed_facts: {e}")))
+}
+
+/// `receipts.vat_parts` as stored: the parts in the snapshot's order, or
+/// nothing when the receipt states one rate.
+fn parts_json(parts: &[crate::snapshot::VatPart]) -> Result<Option<String>, WorkspaceError> {
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    serde_json::to_string(parts)
+        .map(Some)
+        .map_err(|e| WorkspaceError::Corrupt(format!("vat_parts: {e}")))
 }
 
 /// The snapshot rows a run is checked against, and whether their snapshot

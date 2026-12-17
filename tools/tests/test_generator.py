@@ -589,3 +589,26 @@ def test_an_example_that_expects_lines_must_confirm_the_machine_conditions_of_it
     row = find(s["Tester"], exempel_id="ex-bransle-1")
     row["förväntade_rader"], row["verksamhetsandel"] = "", ""
     assert not any("maskinvillkor" in e and "ex-bransle-1" in e for e in errors(s, taxonomy).errors)
+
+
+# VAT-PARTS-01 — the optional column "delmomsregler" on Redovisningsfall
+
+
+def test_part_rules_reach_the_ruleset_and_absent_ones_leave_no_key(sheets, taxonomy):
+    assert {r["delmomsregler"] for r in sheets["Redovisningsfall"]} == {""}
+    s = copy.deepcopy(sheets)
+    find(s["Redovisningsfall"], case_id="bransle.default")["delmomsregler"] = "ing12; ing_manuell"
+    files, _ = _emitted(s, taxonomy)
+    cases = {c["case_id"]: c for c in next(v for k, v in files.items() if k.startswith("ruleset"))["cases"]}
+    assert cases["bransle.default"]["vat_part_rules"] == ["ing12", "ing_manuell"]
+    assert "vat_part_rules" not in cases["grus_och_material.default"]
+
+
+@pytest.mark.parametrize("named", ["ing99", "ing12;ing12", "ing25"])
+def test_an_unknown_or_repeated_part_rule_is_a_hard_error(sheets, taxonomy, named):
+    case = find(sheets["Redovisningsfall"], case_id="bransle.default")
+    assert case["momsregel_id"] == "ing25"
+    for mode in ("draft", "approved"):
+        s = copy.deepcopy(sheets)
+        find(s["Redovisningsfall"], case_id="bransle.default")["delmomsregler"] = named
+        assert any(e.startswith("V3") and "delmomsreg" in e for e in errors(s, taxonomy, mode).errors)

@@ -16,13 +16,31 @@ use crate::money::Ore;
 
 /// Every snapshot schema this build reads. Stated by `sieverk version`, so that a
 /// consumer can refuse to run a build that does not read what it sends.
-pub const SUPPORTED_SCHEMAS: [&str; 5] = ["1.0", "1.1", "1.2", "1.3", "1.4"];
+pub const SUPPORTED_SCHEMAS: [&str; 6] = ["1.0", "1.1", "1.2", "1.3", "1.4", "1.5"];
 /// The schema that carries the two confirmed facts below (CONDITIONAL-RULES-01).
 const SCHEMA_CONFIRMED_FACTS: &str = "1.3";
 /// The schema that carries `receipts[].payment_date` (CASH-DATE-01): schema
 /// 1.3 plus the day a paid invoice was paid. Null means that no separate
 /// payment day is stated; the receipt's own date is never copied into it.
 const SCHEMA_RECEIPT_PAYMENT_DATE: &str = "1.4";
+/// The schema that carries `receipts[].vat_parts` (VAT-PARTS-01): schema 1.4
+/// plus, for a receipt whose document states more than one VAT rate or a part
+/// without VAT, each part as the document states it. Null means that the
+/// receipt states one rate, as before.
+const SCHEMA_RECEIPT_VAT_PARTS: &str = "1.5";
+/// The rates a part may state. Which of them a rule case may carry is
+/// masterdata (`vat_part_rules`); this list is only the form of the field.
+pub const VAT_PART_RATES: [&str; 4] = ["25", "12", "6", "0"];
+
+/// One part of a receipt's VAT as the document states it (VAT-PARTS-01):
+/// the taxable amount at one rate and the VAT on it, in öre. Rate `0` is a
+/// part without VAT.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, Deserialize)]
+pub struct VatPart {
+    pub rate: String,
+    pub base_ore: i64,
+    pub vat_ore: i64,
+}
 
 /// Whether `schema_version` is `since` or a later schema this build reads.
 fn from_schema(schema_version: &str, since: &str) -> bool {
@@ -247,6 +265,8 @@ pub struct Receipt {
     /// Schema 1.4: the day a paid invoice was paid (ISO); `None` = no
     /// separate payment day is stated. Never the receipt's own date copied.
     pub payment_date: Option<String>,
+    /// Schema 1.5: the document's VAT per rate; empty = one rate, as before.
+    pub vat_parts: Vec<VatPart>,
     pub total_amount: Ore,
     pub vat_amount: Ore,
     pub rounding_amount: Ore,
@@ -434,6 +454,8 @@ struct RawReceipt {
     confirmed_facts: BTreeMap<String, String>,
     #[serde(default)]
     payment_date: Option<String>,
+    #[serde(default)]
+    vat_parts: Option<Vec<RawVatPart>>,
     total_amount: String,
     vat_amount: String,
     rounding_amount: String,
@@ -443,6 +465,14 @@ struct RawReceipt {
     #[serde(default)]
     confirmed_at: Option<String>,
     has_image: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawVatPart {
+    rate: String,
+    base: String,
+    vat: String,
 }
 
 #[derive(Deserialize)]
@@ -495,6 +525,75 @@ fn is_two_decimal_money(s: &str) -> bool {
         && int_part.iter().all(u8::is_ascii_digit)
         && dec_part.len() == 2
         && dec_part.iter().all(u8::is_ascii_digit)
+}
+
+/// VAT-PARTS-01: the form of `receipts[].vat_parts`. The parts are the
+/// document's own statement and must be the receipt's amounts exactly: their
+/// taxable amounts sum to the net and their VAT to the VAT, to the öre. Whether
+/// each part's VAT is right for its rate, and whether the rule case may carry
+/// the rate at all, is the engine's question against masterdata — not this one.
+fn vat_parts(
+    path: &str,
+    receipt_id: i64,
+    raw: Vec<RawVatPart>,
+    net: Ore,
+    vat: Ore,
+) -> Result<Vec<VatPart>, SnapshotError> {
+    if raw.is_empty() {
+        return Err(err(
+            path,
+            "an empty list states nothing; use null for one rate",
+        ));
+    }
+    let mut parts: Vec<VatPart> = Vec::with_capacity(raw.len());
+    let (mut base_sum, mut vat_sum) = (Ore(0), Ore(0));
+    for (i, p) in raw.into_iter().enumerate() {
+        let at = |field: &str| format!("{path}[{i}].{field}");
+        if !VAT_PART_RATES.contains(&p.rate.as_str()) {
+            return Err(err(
+                at("rate"),
+                format!(
+                    "expected one of {}, got {:?}",
+                    VAT_PART_RATES.join(", "),
+                    p.rate
+                ),
+            ));
+        }
+        if parts.iter().any(|seen| seen.rate == p.rate) {
+            return Err(err(
+                at("rate"),
+                format!("rate {:?} is stated twice", p.rate),
+            ));
+        }
+        let base = money(&at("base"), &p.base)?;
+        let part_vat = money(&at("vat"), &p.vat)?;
+        if base.0 <= 0 {
+            return Err(err(at("base"), "a part has a positive taxable amount"));
+        }
+        if part_vat.0 < 0 || (p.rate == "0" && part_vat.0 != 0) {
+            return Err(err(
+                at("vat"),
+                "a part without VAT states 0.00; no part states negative VAT",
+            ));
+        }
+        let overflow = || err(path, "amount overflow while summing the parts");
+        base_sum = Ore(base_sum.0.checked_add(base.0).ok_or_else(overflow)?);
+        vat_sum = Ore(vat_sum.0.checked_add(part_vat.0).ok_or_else(overflow)?);
+        parts.push(VatPart {
+            rate: p.rate,
+            base_ore: base.0,
+            vat_ore: part_vat.0,
+        });
+    }
+    if base_sum != net || vat_sum != vat {
+        return Err(err(
+            path,
+            format!(
+                "receipt:{receipt_id} parts sum to net {base_sum} and vat {vat_sum}, the receipt states net {net} and vat {vat}"
+            ),
+        ));
+    }
+    Ok(parts)
 }
 
 fn money(path: &str, text: &str) -> Result<Ore, SnapshotError> {
@@ -676,6 +775,21 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
                 ));
             }
         }
+        let vat_parts = match r.vat_parts {
+            None => Vec::new(),
+            Some(raw_parts) => {
+                if !from_schema(&raw.schema_version, SCHEMA_RECEIPT_VAT_PARTS) {
+                    return Err(err(
+                        at("vat_parts"),
+                        format!(
+                            "requires schema {SCHEMA_RECEIPT_VAT_PARTS}, snapshot is {}",
+                            raw.schema_version
+                        ),
+                    ));
+                }
+                vat_parts(&at("vat_parts"), r.id, raw_parts, net_amount, vat_amount)?
+            }
+        };
         receipts.push(Receipt {
             id: r.id,
             source_key: r.source_key,
@@ -691,6 +805,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             business_use: r.business_use,
             confirmed_facts: r.confirmed_facts,
             payment_date: r.payment_date,
+            vat_parts,
             total_amount,
             vat_amount,
             rounding_amount,
