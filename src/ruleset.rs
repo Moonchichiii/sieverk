@@ -48,8 +48,21 @@ pub struct VatRule {
     /// bucket; the value is masterdata, the engine only carries it.
     #[serde(default)]
     pub classification: Option<String>,
+    /// VAT-FORMS-01: other exact ways a document may have computed its VAT,
+    /// besides rate × net rounded to the öre. Each name is one formula, not
+    /// a tolerance; an empty list leaves the single formula. Masterdata.
+    #[serde(default)]
+    pub amount_forms: Vec<String>,
     pub review: Review,
 }
+
+/// VAT = the consideration including VAT, before any separate öre rounding,
+/// × rate / (100 + rate), rounded half up to the öre. At 25 % that is 20 %.
+pub const VAT_FORM_GROSS_ORE: &str = "gross_ore";
+/// The forms the engine knows. A VAT amount rounded to whole kronor is not
+/// one of them: only the amount to pay may be rounded, as a separate öre
+/// rounding, never the VAT itself.
+pub const VAT_AMOUNT_FORMS: [&str; 1] = [VAT_FORM_GROSS_ORE];
 
 impl VatRule {
     pub fn has_validity_period(&self) -> bool {
@@ -323,6 +336,26 @@ pub fn parse_vat_rules(bytes: &[u8]) -> Result<VatRules, MasterdataError> {
             if from > to {
                 return Err(MasterdataError::new(&path, "valid_from is after valid_to"));
             }
+        }
+        for (i, form) in r.amount_forms.iter().enumerate() {
+            if !VAT_AMOUNT_FORMS.contains(&form.as_str()) {
+                return Err(MasterdataError::new(
+                    &path,
+                    "amount_forms may only name gross_ore",
+                ));
+            }
+            if r.amount_forms[..i].contains(form) {
+                return Err(MasterdataError::new(
+                    &path,
+                    "amount_forms names a form twice",
+                ));
+            }
+        }
+        if !r.amount_forms.is_empty() && r.rates.iter().all(|rate| rate == "0") {
+            return Err(MasterdataError::new(
+                &path,
+                "amount_forms has no meaning on a rule without a positive rate",
+            ));
         }
         if r.rates.len() == 1 && r.rates[0] == "0" && blank(&r.classification) {
             return Err(MasterdataError::new(

@@ -540,6 +540,20 @@ def test_vat_validity_and_classification_reach_the_vat_file(sheets, taxonomy):
     assert not {"valid_from", "valid_to", "classification"} & set(rules["ing25"])
 
 
+def test_vat_amount_forms_are_names_the_generator_knows_and_reach_the_vat_file(sheets, taxonomy):
+    s = copy.deepcopy(sheets)
+    find(s["Momsregler"], momsregel_id="ing25")["beloppsformer"] = "gross_ore"
+    files, _ = _emitted(s, taxonomy)
+    rules = {r["id"]: r for r in next(v for k, v in files.items() if k.startswith("vat"))["rules"]}
+    assert rules["ing25"]["amount_forms"] == ["gross_ore"]
+    assert "amount_forms" not in rules["ing12"]
+    # A whole-krona form, a span or a repeated name is no formula the generator knows.
+    for bad in ("net_krona", "within_one_krona", "gross_ore;gross_ore"):
+        t = copy.deepcopy(sheets)
+        find(t["Momsregler"], momsregel_id="ing25")["beloppsformer"] = bad
+        assert any(e.startswith("V7") and "ing25" in e for e in errors(t, taxonomy, "draft").errors), bad
+
+
 def test_an_example_states_the_two_answers_of_snapshot_1_3_and_absent_ones_leave_no_key(sheets, taxonomy):
     assert {(r["verksamhetsandel"], r["betalningsmottagare"]) for r in sheets["Tester"]} == {("", "")}
     files, _ = _emitted(sheets, taxonomy)

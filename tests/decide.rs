@@ -2194,3 +2194,170 @@ fn amount_rules_malformed_requirements_and_answers_are_refused() {
     });
     decide(&sb, "named-amount", &raw).refused("SNAPSHOT_REJECTED");
 }
+
+fn forms_root(sb: &Sandbox, name: &str, rule: &str, forms: Value) -> PathBuf {
+    let root = sb.masterdata_copy(name);
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let found = rules.iter_mut().find(|r| r["id"] == rule).expect("rule");
+        found["amount_forms"] = forms;
+    });
+    root
+}
+
+// VAT-FORMS-01. A receipt often states VAT as a fifth of the price paid, and
+// that amount can differ by one öre from a quarter of the net amount. The
+// rule may name that formula; then exactly its result is accepted, and the
+// row's own amounts are posted. One öre off both formulas is still refused.
+// Which formulas a real rule names is an accounting decision — TEST ONLY.
+#[test]
+fn vat_forms_a_fifth_of_the_price_is_accepted_only_when_the_rule_names_it() {
+    let sb = Sandbox::new("vat-forms-gross");
+    // 10.02 paid: a fifth is 2.00 (2.004); a quarter of the net 8.02 is 2.01 (2.005).
+    let fifth = || receipt(101, "Bränsle", "2026-03-14", "8.02", "2.00", "10.02");
+    let off = || receipt(101, "Bränsle", "2026-03-14", "8.03", "1.99", "10.02");
+    let plain = sb.masterdata_copy("md-plain");
+    let named = forms_root(&sb, "md-gross", "ing25", json!(["gross_ore"]));
+
+    let raw = mini(|v| v["receipts"] = json!([fifth(), r2()]));
+    let r = decide_with(&sb, "plain", &raw, &plain).ok().doc();
+    let r = row(&r, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+
+    let doc = decide_with(&sb, "named", &raw, &named).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["stop"].is_null(), "{r}");
+    let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+    amounts.sort();
+    assert_eq!(
+        amounts,
+        [-1002, 200, 802],
+        "the row's own amounts, to the öre"
+    );
+    // The ordinary formula still holds beside the named one.
+    assert!(row(&doc, "receipt:102")["stop"].is_null());
+
+    let raw = mini(|v| v["receipts"] = json!([off(), r2()]));
+    let doc = decide_with(&sb, "off", &raw, &named).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+        "{r}"
+    );
+}
+
+// The same formula on an income: 1001.01 received, a fifth is 200.20
+// (200.202); a quarter of the net 800.81 is 200.20 too, so that row needs no
+// form. 1002.02 received: a fifth is 200.40 (200.404), a quarter of the net
+// 801.62 is 200.41 (200.405). VAT stated in whole kronor is no formula at
+// all: only the amount to pay may be rounded, never the VAT.
+#[test]
+fn vat_forms_an_income_follows_the_same_formula_and_whole_krona_vat_is_refused() {
+    let sb = Sandbox::new("vat-forms-income");
+    let plain = sb.masterdata_copy("md-plain");
+    let named = forms_root(&sb, "md-gross-out", "utg25", json!(["gross_ore"]));
+    let entry = |ex: &str, vat: &str, inc: &str| {
+        income(201, "2026-04-20", Some("2026-05-05"), ex, vat, inc)
+    };
+    for (tag, ex, vat, inc, root, posted) in [
+        ("plain", "801.62", "200.40", "1002.02", &plain, false),
+        ("fifth", "801.62", "200.40", "1002.02", &named, true),
+        ("quarter", "801.61", "200.40", "1002.01", &named, true),
+        ("one-ore-off", "801.63", "200.39", "1002.02", &named, false),
+        (
+            "whole-krona-down",
+            "1001.00",
+            "250.00",
+            "1251.00",
+            &named,
+            false,
+        ),
+        (
+            "whole-krona-up",
+            "1002.00",
+            "251.00",
+            "1253.00",
+            &named,
+            false,
+        ),
+    ] {
+        let raw = mini(|v| v["income_entries"] = json!([entry(ex, vat, inc)]));
+        let doc = decide_with(&sb, tag, &raw, root).ok().doc();
+        let r = row(&doc, "income:201");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            assert_eq!(
+                signed_lines(r).iter().map(|l| l.1).sum::<i64>(),
+                0,
+                "{tag}: balanced"
+            );
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert!(
+                finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+                "{tag}: {r}"
+            );
+        }
+    }
+}
+
+// The öre rounding of the amount paid stays outside the formula. A purchase
+// of 12.47 is paid as 12.00 with a rounding of -0.47. A fifth of 12.47 is
+// 2.49 and is accepted; a fifth of the 12.00 actually paid, 2.40, is not.
+#[test]
+fn vat_forms_the_ore_rounding_is_kept_apart_from_the_formula() {
+    let sb = Sandbox::new("vat-forms-rounding");
+    let named = forms_root(&sb, "md-gross-r", "ing25", json!(["gross_ore"]));
+    edit_json(&masterdata_file(&named, "counter-accounts-"), |v| {
+        v["rounding_account"] = "4470".into();
+    });
+    for (tag, net, vat, posted) in [
+        ("before", "9.98", "2.49", true),
+        ("after", "10.07", "2.40", false),
+    ] {
+        let mut paid = receipt(101, "Bränsle", "2026-03-14", net, vat, "12.00");
+        paid["rounding_amount"] = "-0.47".into();
+        let raw = mini(|v| v["receipts"] = json!([paid, r2()]));
+        let doc = decide_with(&sb, tag, &raw, &named).ok().doc();
+        let r = row(&doc, "receipt:101");
+        if posted {
+            assert!(r["stop"].is_null(), "{tag}: {r}");
+            let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+            amounts.sort();
+            assert_eq!(amounts, [-1200, -47, 249, 998], "{tag}: to the öre");
+        } else {
+            assert!(r["decision"].is_null(), "{tag}: {r}");
+            assert!(
+                finding_codes(r).contains(&"VAT_MISMATCH".to_string()),
+                "{tag}: {r}"
+            );
+        }
+    }
+}
+
+// A form is a name the engine knows. An unknown name, a repeated name and a
+// form on a rule without a positive rate are refused as masterdata errors.
+#[test]
+fn vat_forms_unknown_or_meaningless_forms_are_refused() {
+    let sb = Sandbox::new("vat-forms-refused");
+    for (tag, forms) in [
+        ("unknown", json!(["within_one_krona"])),
+        ("krona", json!(["net_krona"])),
+        ("twice", json!(["gross_ore", "gross_ore"])),
+    ] {
+        let root = forms_root(&sb, &format!("md-{tag}"), "ing25", forms);
+        decide_with(&sb, tag, &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+    }
+    let root = zero_vat_root(&sb, "md-zero-form");
+    edit_json(&masterdata_file(&root, "vat-rules-"), |v| {
+        let rules = v["rules"].as_array_mut().expect("rules");
+        let zero = rules.iter_mut().find(|r| r["id"] == "ing0").expect("ing0");
+        zero["amount_forms"] = json!(["gross_ore"]);
+    });
+    decide_with(&sb, "zero", &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+}

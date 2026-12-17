@@ -210,3 +210,26 @@ En rad som anger moms under en sådan regel motsäger regeln och bokförs inte
 regeln som fallet pekar på, och vilket fall som gäller avgörs av maskinvillkoren.
 Ej eller delvis avdragsgill moms vid en positiv sats byggs fortfarande inte
 (`VAT_BRANCH_NOT_IMPLEMENTED`).
+
+## H. Beloppsformer för moms (VAT-FORMS-01, 2026-12-17)
+
+Motorn godtar ett underlags momsbelopp bara när det är exakt det belopp en känd formel ger.
+Formeln sats × beskattningsunderlag, avrundad matematiskt till helt öre, gäller alltid (E1, Formel B).
+
+En momsregel får därutöver namnge andra exakta formler i kolumnen `beloppsformer` på bladet
+Momsregler (`amount_forms` i `vat-rules-*.json`). Kolumnen är valfri; tom kolumn ger dagens beteende.
+
+| Namn | Formel |
+|---|---|
+| `gross_ore` | ersättningen inklusive moms, före separat öresutjämning, × sats / (100 + sats), avrundad matematiskt till helt öre. Vid 25 % är det 20 % av ersättningen |
+
+1. En form är en formel med ett enda resultat, aldrig ett spann. Ett belopp som ligger ett öre från
+   varje tillåten formel stoppas med `VAT_MISMATCH`, precis som förut.
+2. Motorn bokför alltid underlagets egna belopp. Formen avgör bara om raden får bokföras.
+3. Öresutjämningen ingår inte i formeln. Ersättningen är netto + moms; det avrundade belopp som
+   betalades är ett annat tal, och skillnaden bokförs som förut på öresutjämningskontot.
+4. Ett momsbelopp avrundat till hela kronor är ingen form. Okända namn, ett namn två gånger och en
+   form på en regel utan positiv sats är fel i masterdatan (V7 i generatorn, `MASTERDATA_INVALID` i motorn).
+5. Vilka regler som namnger en form är masterdata och granskarens beslut. Motorn och generatorn
+   innehåller ingen regel som gör det; testerna använder syntetiska regler.
+6. Ingen regel för vinstmarginalbeskattning ingår.

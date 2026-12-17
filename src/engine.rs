@@ -52,6 +52,7 @@ use chrono::NaiveDate;
 use crate::money::Ore;
 use crate::ruleset::{
     amount_bound, AccountingCase as RuleCase, CounterRule, Masterdata, Requirement, VatRule,
+    VAT_FORM_GROSS_ORE,
 };
 use crate::workspace::{
     income_counter_key, EngineState, EntityContext, PersistedCase, PersistedFinding, PersistedLine,
@@ -1287,6 +1288,45 @@ fn expected_vat_ore(case_seq: i32, net: Ore, rate: i64) -> Result<i64, EngineErr
     Ok(rounded / 100)
 }
 
+/// VAT-FORMS-01: is the row's own VAT one of the exact amounts the rule
+/// allows? Always rate × net to the öre (Formula B); in addition each form
+/// the rule names in masterdata. A form is one formula with one result —
+/// never a span — so a row one öre off every allowed formula is refused.
+fn vat_amount_accepted(
+    case_seq: i32,
+    net: Ore,
+    vat: Ore,
+    rate: i64,
+    rule: &VatRule,
+) -> Result<bool, EngineError> {
+    if vat.0 == expected_vat_ore(case_seq, net, rate)? {
+        return Ok(true);
+    }
+    let overflow = || EngineError::MoneyInvariant {
+        case_seq,
+        detail: "vat form arithmetic overflows i64".to_string(),
+    };
+    for form in &rule.amount_forms {
+        let allowed = if form == VAT_FORM_GROSS_ORE {
+            // price including VAT × rate / (100 + rate), half up to the öre.
+            let gross = net.0.checked_add(vat.0).ok_or_else(overflow)?;
+            let divisor = 100 + rate;
+            let doubled = gross
+                .checked_mul(rate)
+                .and_then(|x| x.checked_mul(2))
+                .and_then(|x| x.checked_add(divisor))
+                .ok_or_else(overflow)?;
+            doubled / (2 * divisor)
+        } else {
+            continue;
+        };
+        if vat.0 == allowed {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// How a usable VAT rule is posted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VatBranch {
@@ -1517,7 +1557,7 @@ fn receipt_lines(
                     )
                 }));
             }
-            if vat.0 != expected {
+            if !vat_amount_accepted(seq, Ore(net.0), Ore(vat.0), rate, vat_rule)? {
                 return Ok(Err(Skip::VatMismatch(format!(
                     "source vat {} does not equal expected {expected} öre at {rate} %",
                     vat.0
@@ -1689,7 +1729,7 @@ fn income_lines(
                     )
                 }));
             }
-            if vat.0 != expected {
+            if !vat_amount_accepted(seq, Ore(ex_vat.0), Ore(vat.0), rate, vat_rule)? {
                 return Ok(Err(Skip::VatMismatch(format!(
                     "source vat {} does not equal expected {expected} öre at {rate} %",
                     vat.0

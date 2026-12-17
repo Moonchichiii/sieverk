@@ -65,6 +65,8 @@ ROLES = ("accounting_reviewer", "author")
 AUTOMATIONS = ("Automatic", "Conditional", "Manual")
 DIRECTIONS = ("ingående", "utgående")
 DEDUCTIBILITY = ("full", "ingen", "manuell")
+# VAT-FORMS-01: other exact formulas a document may have used for its VAT. Names, never spans.
+VAT_AMOUNT_FORMS = ("gross_ore",)
 KINDS = ("tillgång", "skuld", "eget_kapital", "intäkt", "kostnad")
 BUSINESS_GROUPS = ("skog", "djur", "odling", "mark", "base")
 BOOKKEEPING = ("cash", "invoice")
@@ -107,7 +109,7 @@ class BuildFailure(Exception):
 # CONDITIONAL-RULES-01: columns a workbook may carry after its review columns.
 # A workbook without them is read as before and builds the same bytes.
 OPTIONAL_COLUMNS: dict[str, tuple[str, ...]] = {
-    "Momsregler": ("giltig_från_datum", "giltig_till_datum", "momsklass"),
+    "Momsregler": ("giltig_från_datum", "giltig_till_datum", "momsklass", "beloppsformer"),
     "Redovisningsfall": ("maskinvillkor",),
     # The two answers of snapshot 1.3, as an example row states them.
     "Tester": ("verksamhetsandel", "betalningsmottagare"),
@@ -490,6 +492,14 @@ def validate(
                 rep.error("V7", f"Momsregler/{rid}: {label} {day!r} är inte ÅÅÅÅ-MM-DD")
         if first and last and _iso_day(first) and _iso_day(last) and first > last:
             rep.error("V7", f"Momsregler/{rid}: giltig_från_datum ligger efter giltig_till_datum")
+        forms = [f.strip() for f in r.get("beloppsformer", "").split(";") if f.strip()]
+        for form in forms:
+            if form not in VAT_AMOUNT_FORMS:
+                rep.error("V7", f"Momsregler/{rid}: okänd beloppsform {form!r} (tillåtna: {', '.join(VAT_AMOUNT_FORMS)})")
+        if len(set(forms)) != len(forms):
+            rep.error("V7", f"Momsregler/{rid}: en beloppsform anges två gånger")
+        if forms and all(rate == "0" for rate in rates):
+            rep.error("V7", f"Momsregler/{rid}: beloppsformer saknar mening på en regel utan positiv sats")
         if rates == ["0"] and not r.get("momsklass", ""):
             rep.error("V7", f"Momsregler/{rid}: en regel med enbart satsen 0 kräver momsklass")
         vat_rules[rid] = r
@@ -808,6 +818,11 @@ def emit(sheets: dict[str, list[dict[str, str]]], model: dict[str, Any], taxonom
                 **({"valid_from": r["giltig_från_datum"]} if r.get("giltig_från_datum") else {}),
                 **({"valid_to": r["giltig_till_datum"]} if r.get("giltig_till_datum") else {}),
                 **({"classification": r["momsklass"]} if r.get("momsklass") else {}),
+                **(
+                    {"amount_forms": [f.strip() for f in r["beloppsformer"].split(";") if f.strip()]}
+                    if r.get("beloppsformer")
+                    else {}
+                ),
                 "review": _review(r),
             }
             for rid, r in sorted(model["vat_rules"].items())
