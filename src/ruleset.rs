@@ -221,6 +221,12 @@ pub struct AccountingCase {
     pub account: Option<String>,
     #[serde(default)]
     pub vat_rule: Option<String>,
+    /// VAT-PARTS-01: the other VAT rules a receipt under this case may carry
+    /// as a part beside `vat_rule`, when its document states more than one
+    /// rate or a part without VAT. Empty = none: such a receipt is not posted.
+    /// Masterdata; the engine never adds a rate of its own.
+    #[serde(default)]
+    pub vat_part_rules: Vec<String>,
     #[serde(default = "default_counter_rule")]
     pub counter_rule: String,
     #[serde(default)]
@@ -655,6 +661,27 @@ pub fn validate_masterdata(md: &Masterdata) -> Result<(), MasterdataError> {
                     format!("vat_rule {v:?} is not defined"),
                 ));
             }
+        }
+        for (i, part) in c.vat_part_rules.iter().enumerate() {
+            if !vat_ids.contains(part.as_str()) {
+                return Err(MasterdataError::new(
+                    &path,
+                    format!("vat_part_rules names {part:?}, which is not defined"),
+                ));
+            }
+            if c.vat_rule.as_deref() == Some(part.as_str()) || c.vat_part_rules[..i].contains(part)
+            {
+                return Err(MasterdataError::new(
+                    &path,
+                    format!("vat_part_rules names {part:?} twice or repeats vat_rule"),
+                ));
+            }
+        }
+        if !c.vat_part_rules.is_empty() && c.vat_rule.is_none() {
+            return Err(MasterdataError::new(
+                &path,
+                "vat_part_rules requires a vat_rule",
+            ));
         }
         if c.counter_rule != COUNTER_RULE_DEFAULT {
             require_account(&md.chart, &c.counter_rule, &path, c.automation != "Manual")?;

@@ -102,6 +102,11 @@ SHEETS: dict[str, tuple[str, ...]] = {
 }
 
 
+def _part_rules(row: dict) -> list[str]:
+    """VAT-PARTS-01: the case's "delmomsregler" as a list, in the order written."""
+    return [p.strip() for p in (row.get("delmomsregler") or "").split(";") if p.strip()]
+
+
 class BuildFailure(Exception):
     """Hard validation failure — nothing is written."""
 
@@ -110,7 +115,9 @@ class BuildFailure(Exception):
 # A workbook without them is read as before and builds the same bytes.
 OPTIONAL_COLUMNS: dict[str, tuple[str, ...]] = {
     "Momsregler": ("giltig_från_datum", "giltig_till_datum", "momsklass", "beloppsformer"),
-    "Redovisningsfall": ("maskinvillkor",),
+    # VAT-PARTS-01: "delmomsregler" names, separated by ";", the other VAT rules a
+    # receipt under the case may carry as a part beside its own rule.
+    "Redovisningsfall": ("maskinvillkor", "delmomsregler"),
     # The two answers of snapshot 1.3, as an example row states them.
     "Tester": ("verksamhetsandel", "betalningsmottagare"),
 }
@@ -566,6 +573,14 @@ def validate(
             account_ok(r["konto"], where, "V3", proposable_needed=r["automation"] != "Manual")
         if r["momsregel_id"] and r["momsregel_id"] not in vat_rules:
             rep.error("V3", f"{where}: momsregel {r['momsregel_id']!r} saknas")
+        part_rules = _part_rules(r)
+        for part in part_rules:
+            if part not in vat_rules:
+                rep.error("V3", f"{where}: delmomsregel {part!r} saknas")
+        if len(set(part_rules)) != len(part_rules) or r["momsregel_id"] in part_rules:
+            rep.error("V3", f"{where}: delmomsregler upprepar en regel eller fallets egen momsregel")
+        if part_rules and not r["momsregel_id"]:
+            rep.error("V3", f"{where}: delmomsregler kräver en momsregel")
         if r["motkonto_regel"] and r["motkonto_regel"] != "enligt_motkonton":
             account_ok(r["motkonto_regel"], f"{where} (motkonto)", "V3", proposable_needed=r["automation"] != "Manual")
         if r["automation"] == "Automatic" and not (r["konto"] and r["momsregel_id"] and (r["motkonto_regel"] or "enligt_motkonton")):
@@ -878,6 +893,7 @@ def emit(sheets: dict[str, list[dict[str, str]]], model: dict[str, Any], taxonom
                 "question": fraga or None,
                 "description": r["beskrivning"] or None,
                 **({"requires": parse_requirements(r["maskinvillkor"])} if r.get("maskinvillkor") else {}),
+                **({"vat_part_rules": _part_rules(r)} if _part_rules(r) else {}),
                 "review": _review(r),
             }
         )

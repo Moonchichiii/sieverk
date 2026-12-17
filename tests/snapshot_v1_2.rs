@@ -821,3 +821,39 @@ fn schema_1_4_carries_the_receipt_payment_date_and_keeps_djangos_digest() {
         ws.snapshot_digest(&raw).expect("digest")
     );
 }
+
+// VAT-PARTS-01: schema 1.5 is 1.4 plus `receipts[].vat_parts`. The fixture is
+// the 1.4 one with the field on every receipt (null) and one receipt that
+// states its VAT as a part; Django's digest of it is the engine's.
+#[test]
+fn schema_1_5_carries_the_receipt_vat_parts_and_keeps_djangos_digest() {
+    const V15: &str = "fixtures/snapshots/testgarden-2026-1.5.json";
+    let raw = read(V15);
+    let snap = parse_snapshot(&raw).expect("1.5 parses");
+    assert_eq!(snap.schema_version, "1.5");
+    let stated: Vec<(i64, &str, i64, i64)> = snap
+        .receipts
+        .iter()
+        .flat_map(|r| {
+            r.vat_parts
+                .iter()
+                .map(move |p| (r.id, p.rate.as_str(), p.base_ore, p.vat_ore))
+        })
+        .collect();
+    assert_eq!(stated, [(20, "25", 700_000, 175_000)]);
+    assert!(
+        snap.receipts
+            .iter()
+            .filter(|r| r.vat_parts.is_empty())
+            .count()
+            > 1
+    );
+    let db = TempDb::new("digest-1-5");
+    let ws = Workspace::create(db.path()).expect("create");
+    let golden: Value =
+        serde_json::from_slice(&read("fixtures/snapshots/django-digests.json")).expect("json");
+    assert_eq!(
+        golden["digests"]["testgarden-2026-1.5.json"],
+        ws.snapshot_digest(&raw).expect("digest")
+    );
+}

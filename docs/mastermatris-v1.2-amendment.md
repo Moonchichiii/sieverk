@@ -101,6 +101,7 @@ förut och ger byte-identiska artefakter.
 | Flik | Kolumn | Innehåll | Artefakt |
 |---|---|---|---|
 | Redovisningsfall | `maskinvillkor` | `faktum=värde; faktum=värde`, och för radens belopp `belopp>=gräns; belopp<gräns` (se F) | `cases[].requires` |
+| Redovisningsfall | `delmomsregler` | `momsregel_id; momsregel_id` (VAT-PARTS-01): de andra momsregler ett kvitto under fallet får bära som del bredvid fallets egen momsregel, när underlaget anger flera momssatser eller en del utan moms. Tom = inga. Varje regel ska finnas, får inte upprepas och får inte vara fallets egen | `cases[].vat_part_rules` |
 | Momsregler | `giltig_från_datum`, `giltig_till_datum` | `ÅÅÅÅ-MM-DD`, första och sista dag | `rules[].valid_from`, `valid_to` |
 | Momsregler | `momsklass` | fri kod som anger vilken sorts "ingen moms" regeln står för | `rules[].classification` |
 | Tester | `verksamhetsandel`, `betalningsmottagare` | exemplets två svar enligt snapshot 1.3; tomt = aldrig tillfrågad | `examples[].input.business_use`, `payment_destination` |

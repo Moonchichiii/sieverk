@@ -107,6 +107,8 @@ pub enum SourceFacts {
         confirmed_facts: Option<String>,
         /// Snapshot 1.4: the day a paid invoice was paid; `None` = not stated.
         payment_date: Option<NaiveDate>,
+        /// Snapshot 1.5: the document's VAT per rate; empty = one rate.
+        vat_parts: Vec<crate::snapshot::VatPart>,
     },
     Income {
         ex_vat: Ore,
@@ -490,6 +492,7 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 business_use: r.business_use.clone(),
                 confirmed_facts: r.confirmed_facts.clone(),
                 payment_date: r.payment_date,
+                vat_parts: r.parts()?,
             },
             states_confirmed_facts,
         });
@@ -1330,6 +1333,87 @@ fn vat_amount_accepted(
     Ok(false)
 }
 
+/// VAT-PARTS-01: are the parts of a receipt's VAT, as its document states
+/// them, each allowed by masterdata and each exact?
+///
+/// A part at the rule case's own rate is checked against `main_rule`. A part
+/// at another rate needs exactly one rule among the case's `vat_part_rules`
+/// with that single rate, usable and in force, the same way the case's own
+/// rule is; none or several is a stop, never a choice. Every part with VAT is
+/// one of the exact amounts its rule allows (`vat_amount_accepted`), and its
+/// rule posts on the same VAT account as the case's rule, since the voucher
+/// has one VAT line. The parts' sums were proved equal to the receipt's net
+/// and VAT when the snapshot was read.
+fn vat_parts_accepted(
+    case_seq: i32,
+    parts: &[crate::snapshot::VatPart],
+    rule_case: &crate::ruleset::AccountingCase,
+    main_rule: &VatRule,
+    main_branch: VatBranch,
+    tax_point: Option<NaiveDate>,
+    masterdata: &Masterdata,
+) -> Result<Result<(), Skip>, EngineError> {
+    let VatBranch::Rate(main_rate) = main_branch else {
+        return Ok(Err(Skip::VatMismatch(format!(
+            "vat rule {} carries no VAT but the receipt states vat parts",
+            main_rule.id
+        ))));
+    };
+    for part in parts {
+        let part_rule = if part.rate == main_rate.to_string() {
+            main_rule
+        } else {
+            let mut candidates = rule_case
+                .vat_part_rules
+                .iter()
+                .filter_map(|id| masterdata.vat.rules.iter().find(|r| &r.id == id))
+                .filter(|r| r.rates.len() == 1 && r.rates[0] == part.rate);
+            match (candidates.next(), candidates.next()) {
+                (Some(only), None) => only,
+                (None, _) => {
+                    return Ok(Err(Skip::UnresolvedVat(format!(
+                        "rule case {} names no vat rule for a part at {} %",
+                        rule_case.case_id, part.rate
+                    ))))
+                }
+                (Some(_), Some(_)) => return Ok(Err(Skip::UnresolvedVat(format!(
+                    "rule case {} names several vat rules for a part at {} %; refusing to choose",
+                    rule_case.case_id, part.rate
+                )))),
+            }
+        };
+        if let Err(why) = vat_rule_in_force(part_rule, tax_point) {
+            return Ok(Err(Skip::UnresolvedVat(why)));
+        }
+        let (base, vat) = (Ore(part.base_ore), Ore(part.vat_ore));
+        match vat_branch(part_rule, "ingående") {
+            Err(skip) => return Ok(Err(skip)),
+            Ok(VatBranch::NoVat) if vat.0 != 0 => {
+                return Ok(Err(Skip::VatMismatch(format!(
+                    "part vat {} but vat rule {} carries no VAT",
+                    vat.0, part_rule.id
+                ))))
+            }
+            Ok(VatBranch::NoVat) => {}
+            Ok(VatBranch::Rate(rate)) => {
+                if part_rule.vat_account != main_rule.vat_account {
+                    return Ok(Err(Skip::NotImplemented(
+                        Exclusion::VatBranchNotImplemented,
+                    )));
+                }
+                let expected = expected_vat_ore(case_seq, base, rate)?;
+                if vat.0 == 0 || !vat_amount_accepted(case_seq, base, vat, rate, part_rule)? {
+                    return Ok(Err(Skip::VatMismatch(format!(
+                        "part vat {} does not equal expected {expected} öre at {rate} %",
+                        vat.0
+                    ))));
+                }
+            }
+        }
+    }
+    Ok(Ok(()))
+}
+
 /// How a usable VAT rule is posted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum VatBranch {
@@ -1470,6 +1554,7 @@ fn receipt_lines(
         rounding,
         net,
         payment_method,
+        vat_parts,
         ..
     } = &case.facts
     else {
@@ -1546,6 +1631,22 @@ fn receipt_lines(
         )));
     }
     match branch {
+        // VAT-PARTS-01: the document states its VAT per rate. Each part is
+        // checked against the rule masterdata names for its rate; the row's
+        // one-rate check does not apply and is not relaxed for any other row.
+        _ if !vat_parts.is_empty() => {
+            if let Err(skip) = vat_parts_accepted(
+                seq,
+                vat_parts,
+                rule,
+                vat_rule,
+                branch,
+                verified_tax_point(case),
+                masterdata,
+            )? {
+                return Ok(Err(skip));
+            }
+        }
         VatBranch::Rate(rate) => {
             let expected = expected_vat_ore(seq, *net, rate)?;
             if vat.0 == 0 {
@@ -1581,7 +1682,11 @@ fn receipt_lines(
     let status = assessment.status_ceiling;
     proposal_guard(seq, expense_account, status, entity, masterdata)?;
     proposal_guard(seq, counter_account.as_str(), status, entity, masterdata)?;
-    if branch != VatBranch::NoVat {
+    // A VAT line exists when the row carries VAT. Without parts that is every
+    // row of a positive-rate rule (a zero amount was refused above); with
+    // parts that are all without VAT there is nothing to put on the line.
+    let vat_line = branch != VatBranch::NoVat && vat.0 != 0;
+    if vat_line {
         proposal_guard(
             seq,
             vat_rule.vat_account.as_str(),
@@ -1612,7 +1717,7 @@ fn receipt_lines(
         credit: Ore(0),
     }];
     // No VAT line without VAT: a line with two zero sides is not a line.
-    if branch != VatBranch::NoVat {
+    if vat_line {
         lines.push(ProposedLine {
             line_no: 0,
             account: vat_rule.vat_account.clone(),
@@ -1970,6 +2075,7 @@ fn to_persisted(
                 business_use: _,
                 confirmed_facts: _,
                 payment_date,
+                vat_parts: _,
             } => {
                 row.payment_date = *payment_date;
                 row.total = Some(*total);

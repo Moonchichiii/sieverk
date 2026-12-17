@@ -1876,6 +1876,7 @@ fn s13_public_api_round_trip_is_lossless() {
                 business_use: _,
                 confirmed_facts: _,
                 payment_date: _,
+                vat_parts: _,
             } => {
                 assert_eq!(
                     (pc.total, pc.receipt_vat, pc.rounding, pc.net),
