@@ -1875,6 +1875,7 @@ fn s13_public_api_round_trip_is_lossless() {
                 // snapshot row (CONDITIONAL-RULES-01).
                 business_use: _,
                 confirmed_facts: _,
+                payment_date: _,
             } => {
                 assert_eq!(
                     (pc.total, pc.receipt_vat, pc.rounding, pc.net),

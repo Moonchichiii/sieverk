@@ -1671,7 +1671,7 @@ fn d02_version_states_the_engine_in_one_canonical_line() {
             "fingerprints": { "source": SOURCE_FINGERPRINT, "decision": DECISION_FINGERPRINT },
             // CONDITIONAL-RULES-01: the schemas this build reads, so that a
             // consumer sending 1.3 can refuse a build that does not.
-            "snapshot_schemas": ["1.0", "1.1", "1.2", "1.3"],
+            "snapshot_schemas": ["1.0", "1.1", "1.2", "1.3", "1.4"],
         })
     );
     assert_eq!(
@@ -2360,4 +2360,149 @@ fn vat_forms_unknown_or_meaningless_forms_are_refused() {
         zero["amount_forms"] = json!(["gross_ore"]);
     });
     decide_with(&sb, "zero", &mini(|_| {}), &root).refused("MASTERDATA_INVALID");
+}
+
+// CASH-DATE-01. A paid invoice states, from snapshot 1.4, the day it was
+// paid. Under the cash method it is booked on that day; the receipt's own
+// date is kept as it is and the two are never mixed. `paid` is the payment
+// date put on receipt 101 (dated 2026-03-14); the fiscal year is 2026.
+fn paid_snapshot(method: &str, paid: Option<&str>, edit: impl FnOnce(&mut Value)) -> Vec<u8> {
+    mini(|v| {
+        v["schema_version"] = "1.4".into();
+        set_method(v, method);
+        let mut invoice = r1();
+        if let Some(day) = paid {
+            invoice["payment_date"] = day.into();
+        }
+        edit(&mut invoice);
+        v["receipts"] = json!([invoice, r2()]);
+    })
+}
+
+#[test]
+fn cash_date_a_paid_invoice_is_booked_on_the_day_it_was_paid() {
+    let sb = Sandbox::new("cash-date");
+    for (tag, method, paid, day, rule) in [
+        // Paid on the invoice day itself.
+        (
+            "same-day",
+            "cash",
+            Some("2026-03-14"),
+            "2026-03-14",
+            "SIE-DATE-01.payment_date",
+        ),
+        // Paid later the same year: the payment day, not the invoice day.
+        (
+            "later",
+            "cash",
+            Some("2026-11-30"),
+            "2026-11-30",
+            "SIE-DATE-01.payment_date",
+        ),
+        // Paid before the invoice day (a prepayment): still the payment day.
+        (
+            "earlier",
+            "cash",
+            Some("2026-02-01"),
+            "2026-02-01",
+            "SIE-DATE-01.payment_date",
+        ),
+        // No payment date stated: the receipt's own date, as before.
+        (
+            "missing",
+            "cash",
+            None,
+            "2026-03-14",
+            "SIE-DATE-01.row_date",
+        ),
+        // The invoicing method books on the invoice day whatever was paid when.
+        (
+            "invoicing",
+            "invoice",
+            Some("2026-11-30"),
+            "2026-03-14",
+            "SIE-DATE-01.row_date",
+        ),
+    ] {
+        let raw = paid_snapshot(method, paid, |_| {});
+        let doc = decide(&sb, tag, &raw).ok().doc();
+        let r = row(&doc, "receipt:101");
+        assert!(r["stop"].is_null(), "{tag}: {r}");
+        assert_eq!(r["decision"]["booking_date"], day, "{tag}");
+        assert_eq!(r["decision"]["booking_date_rule"], rule, "{tag}");
+        // One voucher, one VAT line, the same amounts whatever the day.
+        let mut amounts: Vec<i64> = signed_lines(r).iter().map(|l| l.1).collect();
+        amounts.sort();
+        assert_eq!(amounts, [-100000, 20000, 80000], "{tag}");
+        // The other receipt states no payment date and keeps its own day.
+        assert_eq!(
+            row(&doc, "receipt:102")["decision"]["booking_date_rule"],
+            "SIE-DATE-01.row_date",
+            "{tag}"
+        );
+        // The file carries exactly one voucher on that day for these amounts.
+        let e = export_with(&sb, tag, &raw, &repo(SYNTHETIC_ROOT));
+        assert!(e.success, "{tag}: {}", e.stderr);
+        let on_day: Vec<_> = vouchers_by_number(&e.si.expect("SI file"))
+            .into_values()
+            .filter(|v| v.2.iter().any(|l| l.1 == -100000))
+            .collect();
+        assert_eq!(on_day.len(), 1, "{tag}: booked once");
+        assert_eq!(on_day[0].0, day.replace('-', ""), "{tag}: voucher date");
+    }
+}
+
+// An invoice of this year paid after the year's end is not this year's
+// voucher under the cash method. It is stopped with the payment day stated
+// and never booked on the invoice day instead; the file is refused as a
+// whole, so its VAT can be booked in neither year twice. What the year-end
+// itself requires is a separate, unimplemented contract.
+#[test]
+fn cash_date_an_invoice_paid_after_the_year_end_is_never_booked_in_the_invoice_year() {
+    let sb = Sandbox::new("cash-date-next-year");
+    let raw = paid_snapshot("cash", Some("2027-01-10"), |_| {});
+    let doc = decide(&sb, "next", &raw).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert_eq!(r["stop"]["code"], "BOOKING_DATE_OUTSIDE_FISCAL_PERIOD");
+    assert_eq!(r["stop"]["booking_date"], "2027-01-10");
+    assert_eq!(r["stop"]["booking_date_rule"], "SIE-DATE-01.payment_date");
+    let e = export_with(&sb, "next", &raw, &repo(SYNTHETIC_ROOT));
+    assert!(!e.success && e.si.is_none(), "no file: {}", e.stderr);
+}
+
+// An unpaid invoice has no payment day and no counter account: it stops as
+// before. One that states a payment day all the same contradicts itself and
+// is refused. A snapshot older than 1.4 cannot state the field at all, and a
+// payment date that is no date is refused.
+#[test]
+fn cash_date_unpaid_and_malformed_rows_are_refused() {
+    let sb = Sandbox::new("cash-date-refused");
+    let unpaid = paid_snapshot("cash", None, |r| {
+        r["payment_method"] = "supplier_credit".into();
+    });
+    let doc = decide(&sb, "unpaid", &unpaid).ok().doc();
+    let r = row(&doc, "receipt:101");
+    assert!(r["decision"].is_null(), "{r}");
+    assert!(
+        finding_codes(r).contains(&"UNRESOLVED_COUNTER_ACCOUNT".to_string()),
+        "{r}"
+    );
+
+    let contradiction = paid_snapshot("cash", Some("2026-04-01"), |r| {
+        r["payment_method"] = "supplier_credit".into();
+    });
+    decide(&sb, "contradiction", &contradiction).refused("SNAPSHOT_REJECTED");
+
+    let old = mini(|v| {
+        v["schema_version"] = "1.3".into();
+        let mut invoice = r1();
+        invoice["payment_date"] = "2026-04-01".into();
+        v["receipts"] = json!([invoice, r2()]);
+    });
+    decide(&sb, "old-schema", &old).refused("SNAPSHOT_REJECTED");
+
+    let no_date = paid_snapshot("cash", Some("2026-02-30"), |_| {});
+    let refused = decide(&sb, "no-date", &no_date);
+    assert!(!refused.success, "a day that does not exist is refused");
 }

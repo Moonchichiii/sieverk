@@ -143,6 +143,7 @@ fn h1_project_cases_testgarden_in_contract_order_with_verbatim_facts() {
                 has_image,
                 business_use,
                 confirmed_facts,
+                payment_date: _,
             } => {
                 // Schema 1.1 has no named answers: none appear.
                 assert_eq!(confirmed_facts, &None);

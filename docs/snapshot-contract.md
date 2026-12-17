@@ -372,3 +372,39 @@ requires such an answer are therefore applied to no row (see
 
 A workspace file written before this amendment has no column for the two
 facts and is refused on open.
+
+## 11. Amendment log — schema `"1.4"` (a receipt's payment date, CASH-DATE-01)
+
+Status: IMPLEMENTED in the engine, 2026-12-17; not yet pinned by a consumer.
+
+Schema `"1.4"` is schema `"1.3"` plus one optional field on a receipt row:
+
+| Field | Type | Meaning |
+|---|---|---|
+| `receipts[].payment_date` | ISO date or `null` | The day a paid invoice was paid, as the user stated it. `null` = no separate payment day is stated. |
+
+Rules:
+
+- `receipts[].date` is unchanged and is never replaced by `payment_date`, and
+  the sender never copies `date` into `payment_date`. Both are stored as they
+  arrive.
+- Under `bookkeeping_method = "cash"` a receipt that states `payment_date` is
+  booked on that day (`SIE-DATE-01.payment_date`). Without it, and under every
+  other method, it is booked on its own `date` (`SIE-DATE-01.row_date`).
+- A payment day outside the fiscal period stops the row
+  (`BOOKING_DATE_OUTSIDE_FISCAL_PERIOD`) and `export-sie` refuses the whole
+  file. The row is never booked on its invoice date instead, so one invoice
+  can never give a voucher, or a VAT line, in two years. What the year-end
+  requires for an invoice of one year paid in the next is a separate contract
+  that is not implemented.
+- `payment_date` on a receipt whose `payment_method` is `supplier_credit`
+  (an unpaid invoice) is refused: the snapshot contradicts itself.
+- `payment_date` in a snapshot of an older schema is refused.
+- Everything schema `"1.3"` says holds unchanged in `"1.4"`.
+
+A workspace file written before this amendment has no column for the field
+and is refused, never read as if no receipt stated a payment day.
+
+Evidence: `fixtures/snapshots/testgarden-2026-1.4.json` with Django's digest
+in `django-digests.json`; tests `cash_date_*` in `tests/decide.rs` and
+`schema_1_4_carries_the_receipt_payment_date_and_keeps_djangos_digest`.

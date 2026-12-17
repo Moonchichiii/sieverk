@@ -105,6 +105,8 @@ pub enum SourceFacts {
         business_use: Option<String>,
         /// Snapshot 1.3: the named answers, canonical JSON; `None` = none.
         confirmed_facts: Option<String>,
+        /// Snapshot 1.4: the day a paid invoice was paid; `None` = not stated.
+        payment_date: Option<NaiveDate>,
     },
     Income {
         ex_vat: Ore,
@@ -487,6 +489,7 @@ pub fn project_cases(workspace: &Workspace) -> Result<Vec<EngineCase>, EngineErr
                 has_image: r.has_image,
                 business_use: r.business_use.clone(),
                 confirmed_facts: r.confirmed_facts.clone(),
+                payment_date: r.payment_date,
             },
             states_confirmed_facts,
         });
@@ -1966,7 +1969,9 @@ fn to_persisted(
                 has_image,
                 business_use: _,
                 confirmed_facts: _,
+                payment_date,
             } => {
+                row.payment_date = *payment_date;
                 row.total = Some(*total);
                 row.receipt_vat = Some(*vat);
                 row.rounding = Some(*rounding);

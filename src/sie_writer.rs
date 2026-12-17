@@ -261,11 +261,11 @@ pub(crate) fn sie_amount(signed_ore: i64) -> String {
 
 /// SIE-DATE-01: the day a voucher is booked.
 ///
-/// Under the cash method (`bookkeeping_method = "cash"`) an income that has a
-/// payment date is booked on the day it was paid; the snapshot's `date` (the
+/// Under the cash method (`bookkeeping_method = "cash"`) an income or a receipt
+/// that has a payment date is booked on the day it was paid; the snapshot's `date` (the
 /// day of the invoice or settlement) and `payment_date` are both kept as they
 /// are and only this derived day differs. Every other case is booked on its
-/// own `date`: receipts (which carry no payment date), unpaid income (which
+/// own `date`: receipts that state no payment date, unpaid income (which
 /// never reaches the writer: no `obetald` counter row ⇒ Manual), and every
 /// case under the invoicing method or an unknown method.
 ///
@@ -280,7 +280,7 @@ pub fn booking_date(case: &PersistedCase, bookkeeping_method: Option<&str>) -> N
 /// Which branch of SIE-DATE-01 gave a booking day.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BookingDateRule {
-    /// Cash method, an income with a payment date: the day it was paid.
+    /// Cash method, a row with a payment date: the day it was paid.
     PaymentDate,
     /// Every other case: the row's own date.
     RowDate,
@@ -303,7 +303,10 @@ pub fn booking_day(
     bookkeeping_method: Option<&str>,
 ) -> (NaiveDate, BookingDateRule) {
     match (bookkeeping_method, case.source.as_str(), case.payment_date) {
-        (Some("cash"), "income", Some(paid)) => (paid, BookingDateRule::PaymentDate),
+        // CASH-DATE-01: under the cash method a row that states the day it was
+        // paid is booked on that day — an income and, from snapshot 1.4, a
+        // paid invoice alike. The row's own date is kept and never replaced.
+        (Some("cash"), _, Some(paid)) => (paid, BookingDateRule::PaymentDate),
         _ => (case.date, BookingDateRule::RowDate),
     }
 }

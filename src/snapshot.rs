@@ -16,9 +16,19 @@ use crate::money::Ore;
 
 /// Every snapshot schema this build reads. Stated by `sieverk version`, so that a
 /// consumer can refuse to run a build that does not read what it sends.
-pub const SUPPORTED_SCHEMAS: [&str; 4] = ["1.0", "1.1", "1.2", "1.3"];
+pub const SUPPORTED_SCHEMAS: [&str; 5] = ["1.0", "1.1", "1.2", "1.3", "1.4"];
 /// The schema that carries the two confirmed facts below (CONDITIONAL-RULES-01).
 const SCHEMA_CONFIRMED_FACTS: &str = "1.3";
+/// The schema that carries `receipts[].payment_date` (CASH-DATE-01): schema
+/// 1.3 plus the day a paid invoice was paid. Null means that no separate
+/// payment day is stated; the receipt's own date is never copied into it.
+const SCHEMA_RECEIPT_PAYMENT_DATE: &str = "1.4";
+
+/// Whether `schema_version` is `since` or a later schema this build reads.
+fn from_schema(schema_version: &str, since: &str) -> bool {
+    let place = |v: &str| SUPPORTED_SCHEMAS.iter().position(|s| *s == v);
+    matches!((place(schema_version), place(since)), (Some(have), Some(need)) if have >= need)
+}
 /// `receipts[].business_use`: the user's answer to whether the expense is the
 /// business's. Never a share and never a statement about VAT.
 pub const BUSINESS_USE_VALUES: [&str; 3] = ["full", "partial", "unknown"];
@@ -234,6 +244,9 @@ pub struct Receipt {
     pub business_use: Option<String>,
     /// Schema 1.3 only: the user's answers to named control questions.
     pub confirmed_facts: BTreeMap<String, String>,
+    /// Schema 1.4: the day a paid invoice was paid (ISO); `None` = no
+    /// separate payment day is stated. Never the receipt's own date copied.
+    pub payment_date: Option<String>,
     pub total_amount: Ore,
     pub vat_amount: Ore,
     pub rounding_amount: Ore,
@@ -419,6 +432,8 @@ struct RawReceipt {
     business_use: Option<String>,
     #[serde(default)]
     confirmed_facts: BTreeMap<String, String>,
+    #[serde(default)]
+    payment_date: Option<String>,
     total_amount: String,
     vat_amount: String,
     rounding_amount: String,
@@ -504,7 +519,7 @@ fn add(a: Ore, b: Ore) -> Option<Ore> {
 /// a schema on, a missing answer is a missing answer; an older snapshot was
 /// never able to give one and keeps the reading it always had.
 pub fn states_confirmed_facts(schema_version: &str) -> bool {
-    schema_version == SCHEMA_CONFIRMED_FACTS
+    from_schema(schema_version, SCHEMA_CONFIRMED_FACTS)
 }
 
 /// A confirmed fact is one of its contract values, and exists only in the
@@ -519,7 +534,7 @@ fn confirmed_fact(
     let Some(text) = value else {
         return Ok(());
     };
-    if schema_version != SCHEMA_CONFIRMED_FACTS {
+    if !from_schema(schema_version, SCHEMA_CONFIRMED_FACTS) {
         return Err(err(
             path,
             format!("requires schema {SCHEMA_CONFIRMED_FACTS}, snapshot is {schema_version}"),
@@ -547,7 +562,7 @@ fn confirmed_facts(
     if facts.is_empty() {
         return Ok(());
     }
-    if schema_version != SCHEMA_CONFIRMED_FACTS {
+    if !from_schema(schema_version, SCHEMA_CONFIRMED_FACTS) {
         return Err(err(
             path,
             format!("requires schema {SCHEMA_CONFIRMED_FACTS}, snapshot is {schema_version}"),
@@ -643,6 +658,24 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             &r.confirmed_facts,
             &raw.schema_version,
         )?;
+        if r.payment_date.is_some() {
+            if !from_schema(&raw.schema_version, SCHEMA_RECEIPT_PAYMENT_DATE) {
+                return Err(err(
+                    at("payment_date"),
+                    format!(
+                        "requires schema {SCHEMA_RECEIPT_PAYMENT_DATE}, snapshot is {}",
+                        raw.schema_version
+                    ),
+                ));
+            }
+            // An unpaid invoice has no payment day: the two are never mixed.
+            if r.payment_method.as_deref() == Some("supplier_credit") {
+                return Err(err(
+                    at("payment_date"),
+                    "a supplier_credit receipt is unpaid and cannot state a payment_date",
+                ));
+            }
+        }
         receipts.push(Receipt {
             id: r.id,
             source_key: r.source_key,
@@ -657,6 +690,7 @@ fn convert(raw: RawSnapshot) -> Result<Snapshot, SnapshotError> {
             payment_method: r.payment_method,
             business_use: r.business_use,
             confirmed_facts: r.confirmed_facts,
+            payment_date: r.payment_date,
             total_amount,
             vat_amount,
             rounding_amount,
@@ -764,7 +798,7 @@ fn identity_and_period(
     period: Option<Option<RawFiscalPeriod>>,
 ) -> Result<IdentityParts, SnapshotError> {
     // Schema 1.3 is schema 1.2 plus the confirmed facts: the same key rules.
-    if schema != SCHEMA_ACCOUNTING_IDENTITY && schema != SCHEMA_CONFIRMED_FACTS {
+    if !from_schema(schema, SCHEMA_ACCOUNTING_IDENTITY) {
         if identity.is_some() {
             return Err(err(
                 "entity.accounting_identity",

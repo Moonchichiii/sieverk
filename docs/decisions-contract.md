@@ -148,7 +148,7 @@ in snapshot order. Never fewer: a row without a decision is a stop.
 |---|---|
 | `status` | The engine's status: `Automatic` or `Conditional`. Draft masterdata never gives `Automatic`. |
 | `booking_date` | ISO date |
-| `booking_date_rule` | `SIE-DATE-01.payment_date` (cash method, an income with a payment date: the day it was paid) or `SIE-DATE-01.row_date` (every other case: the row's own date) — rule E5, partly implemented |
+| `booking_date_rule` | `SIE-DATE-01.payment_date` (cash method, an income or — from snapshot schema `"1.4"` — a receipt with a payment date: the day it was paid) or `SIE-DATE-01.row_date` (every other case: the row's own date) — rule E5, partly implemented |
 | `text` | The voucher text: the category or income type that matched the rule case (a masterdata name) |
 | `rule_case_id`, `vat_rule_id` | Ids of the accounting case and the VAT rule in the masterdata |
 | `counter_rule` | The counter-account row that was selected: `source`, `key`, `bookkeeping_method` (`null` for a row that applies to every method). A counter row has no id. |

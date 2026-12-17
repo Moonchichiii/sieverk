@@ -790,3 +790,34 @@ fn inspect_commands_print_no_identity() {
     }
     let _ = fs::remove_file(&snapshot_path);
 }
+
+// CASH-DATE-01: schema 1.4 is 1.3 plus `receipts[].payment_date`. Django and
+// Rust must agree on the digest of the same bytes, and the field must arrive.
+#[test]
+fn schema_1_4_carries_the_receipt_payment_date_and_keeps_djangos_digest() {
+    const V14: &str = "fixtures/snapshots/testgarden-2026-1.4.json";
+    let raw = read(V14);
+    let snap = parse_snapshot(&raw).expect("1.4 parses");
+    assert_eq!(snap.schema_version, "1.4");
+    let paid: Vec<(i64, &str, &str)> = snap
+        .receipts
+        .iter()
+        .filter_map(|r| Some((r.id, r.date.as_str(), r.payment_date.as_deref()?)))
+        .collect();
+    assert_eq!(
+        paid,
+        [
+            (20, "2026-06-15", "2026-07-02"),
+            (1, "2026-08-20", "2026-08-20")
+        ],
+        "the invoice date and the payment day are two fields"
+    );
+    let db = TempDb::new("digest-1-4");
+    let ws = Workspace::create(db.path()).expect("create");
+    let golden: Value =
+        serde_json::from_slice(&read("fixtures/snapshots/django-digests.json")).expect("json");
+    assert_eq!(
+        golden["digests"]["testgarden-2026-1.4.json"],
+        ws.snapshot_digest(&raw).expect("digest")
+    );
+}
